@@ -7,33 +7,37 @@
  */
 
 import {
-    IMPORTANCE_LABELS,
     PALETTE,
     POSITIONS,
     SELECTIVE_LOGIC,
     STRATEGIES,
     addCategory,
     applyStrategy,
+    applyTriggerModeKeys,
     blankEntry,
     countContentTokens,
-    deleteEntry,
+    deleteEntriesByKey,
+    entriesOf,
     duplicateEntryDraft,
     entryContent,
     entryTitle,
     escapeHtml,
     freeUid,
+    getEffectiveEntryKeys,
+    getCategories,
     getEntryVisual,
-    hasBookChanges,
     nextSortOrder,
     parseKeyList,
     removeCategory,
     setCategories,
     sanitizeImageSrc,
+    sanitizeColor,
     setEntryVisual,
     strategyOf,
     updateCategory,
 } from './store.js';
 import { cropThumbnail } from './thumbnail-crop.js';
+import { summarizeEntryDescription } from './smart-ai.js';
 
 /* --------------------------------------------------------------- modal shell */
 
@@ -44,12 +48,12 @@ export function setModalCloseHook(hook) {
     modalCloseHook = typeof hook === 'function' ? hook : null;
 }
 
-function createModal({ title, body, footer, small = false, onClose, beforeClose }) {
+export function createModal({ title, body, footer, small = false, className = '', onClose, beforeClose }) {
     const previousFocus = document.activeElement;
     const backdrop = document.createElement('div');
     backdrop.className = 'st-codex-modal-backdrop';
     backdrop.innerHTML = `
-        <div class="st-codex-modal ${small ? 'st-codex-modal-sm' : ''}" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+        <div class="st-codex-modal ${small ? 'st-codex-modal-sm' : ''} ${escapeHtml(className)}" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
             <div class="st-codex-modal-head">
                 <div class="st-codex-modal-title">${escapeHtml(title)}</div>
                 <button class="st-codex-modal-close" type="button" title="Close">
@@ -82,18 +86,22 @@ function createModal({ title, body, footer, small = false, onClose, beforeClose 
             checkingClose = false;
         }
     };
+    const dialog = backdrop.querySelector('.st-codex-modal');
+    dialog.tabIndex = -1;
+    const focusable = () => [...dialog.querySelectorAll('button, input, textarea, select, summary, [tabindex]')]
+        .filter(element => element.tabIndex >= 0 && !element.disabled && element.getClientRects().length
+            && (!element.closest('details:not([open])') || element.matches('summary')));
     const onKey = event => {
         // Stacked dialogs (confirm over editor) must not all close at once.
         const open = document.querySelectorAll('.st-codex-modal-backdrop');
         if (open[open.length - 1] !== backdrop) return;
         if (event.key === 'Tab') {
-            const controls = [...backdrop.querySelectorAll('button, input, textarea, select, summary, [tabindex="0"]')]
-                .filter(element => !element.disabled && element.getClientRects().length
-                    && (!element.closest('details:not([open])') || element.matches('summary')));
+            const controls = focusable();
             const first = controls[0], last = controls.at(-1);
-            if (first && (event.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+            const active = document.activeElement;
+            if (!controls.includes(active) || (event.shiftKey ? active === first : active === last)) {
                 event.preventDefault();
-                (event.shiftKey ? last : first).focus();
+                ((event.shiftKey ? last : first) || dialog).focus();
             }
             return;
         }
@@ -109,6 +117,7 @@ function createModal({ title, body, footer, small = false, onClose, beforeClose 
     });
     document.addEventListener('keydown', onKey);
     document.body.appendChild(backdrop);
+    (focusable()[0] || dialog).focus({ preventScroll: true });
     backdrop.__close = requestClose;
     backdrop.__forceClose = close;
     return backdrop;
@@ -134,7 +143,7 @@ export function confirmDialog({ title, message, confirmLabel = 'Confirm', danger
             small: true,
             onClose: () => settle(false),
             body: `<div class="st-codex-modal-body">
-                       <p class="st-codex-confirm-text">${message}</p>
+                       <div class="st-codex-confirm-text">${message}</div>
                    </div>
                    <div class="st-codex-modal-foot">
                        <div class="st-codex-foot-spacer"></div>
@@ -149,7 +158,7 @@ export function confirmDialog({ title, message, confirmLabel = 'Confirm', danger
             settle(true);
             modal.__close();
         });
-        setTimeout(() => modal.querySelector('#st-codex-confirm-ok')?.focus(), 40);
+        modal.querySelector(danger ? '#st-codex-confirm-cancel' : '#st-codex-confirm-ok').focus();
     });
 }
 
@@ -199,9 +208,13 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
     let entryKey = isNew ? String(draft.uid)
         : Object.keys(data.entries).find(key => data.entries[key] === entry) ?? String(draft.uid);
     const visual = getEntryVisual(draft);
+    const hasNativeDescriptionKeys = visual.triggerMode === 'description'
+        && [draft.key, draft.keysecondary].some(keys => Array.isArray(keys) && keys.length > 0);
     const originalEntry = draft;
 
     let imageValue = visual.image || '';
+    let rightPanelMode = visual.triggerMode;
+    const initialRightMode = rightPanelMode;
     const selectedCategory = app.categories.some(category => category.id === visual.categoryId) ? visual.categoryId : 'uncategorized';
     let saving = false;
     let initialState;
@@ -316,23 +329,51 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
                     </div>
 
                     <div class="st-codex-entry-keywords">
-                        ${keyField('st-codex-ed-keys', 'Primary Trigger Keys', 'e.g. enclave, city, outpost',
-                            'Used for keyword activation. Separate keys with commas.')}
-                        <div class="st-codex-entry-filter">
-                            ${keyField('st-codex-ed-secondary', 'Optional Filter Keys', 'e.g. north gate, night watch',
-                                'Separate filter keys with commas.')}
-                            <div class="st-codex-filter-controls" role="group" aria-labelledby="st-codex-filter-label" aria-describedby="st-codex-filter-hint">
-                                <div class="st-codex-field">
-                                    <label class="st-codex-label" id="st-codex-filter-label" for="st-codex-ed-logic">Filter-key logic</label>
-                                    <select class="st-codex-select" id="st-codex-ed-logic">${logicOptions}</select>
-                                </div>
-                                <label class="st-codex-toggle" for="st-codex-ed-selective">
-                                    <span class="st-codex-toggle-text"><strong>Require a filter key</strong></span>
-                                    <input type="checkbox" id="st-codex-ed-selective" ${draft.selective !== false ? 'checked' : ''}>
-                                    <span class="st-codex-toggle-track" aria-hidden="true"><span></span></span>
-                                </label>
+                        <div class="st-codex-panel-mode-bar">
+                            <div class="st-codex-mode-switch" id="st-codex-ed-mode-switch" role="group" aria-label="Trigger configuration mode">
+                                <button type="button" data-right-mode="keys" aria-pressed="${rightPanelMode === 'keys'}">Trigger Keys</button>
+                                <button type="button" data-right-mode="description" aria-pressed="${rightPanelMode === 'description'}">Description</button>
                             </div>
-                            <span class="st-codex-hint" id="st-codex-filter-hint">Apply this rule to the filter keys after a primary match when the switch is on.</span>
+                        </div>
+                        <div class="st-codex-keys-pane" id="st-codex-ed-keys-pane" ${rightPanelMode === 'description' ? 'hidden' : ''}>
+                            ${keyField('st-codex-ed-keys', 'Primary Trigger Keys', 'e.g. enclave, city, outpost',
+                                'Used for keyword activation. Separate keys with commas.')}
+                            <div class="st-codex-entry-filter">
+                                ${keyField('st-codex-ed-secondary', 'Optional Filter Keys', 'e.g. north gate, night watch',
+                                    'Separate filter keys with commas.')}
+                                <div class="st-codex-filter-controls" role="group" aria-labelledby="st-codex-filter-label" aria-describedby="st-codex-filter-hint">
+                                    <div class="st-codex-field">
+                                        <label class="st-codex-label" id="st-codex-filter-label" for="st-codex-ed-logic">Filter-key logic</label>
+                                        <select class="st-codex-select" id="st-codex-ed-logic">${logicOptions}</select>
+                                    </div>
+                                    <label class="st-codex-toggle" for="st-codex-ed-selective">
+                                        <span class="st-codex-toggle-text"><strong>Require a filter key</strong></span>
+                                        <input type="checkbox" id="st-codex-ed-selective" ${draft.selective !== false ? 'checked' : ''}>
+                                        <span class="st-codex-toggle-track" aria-hidden="true"><span></span></span>
+                                    </label>
+                                </div>
+                                <span class="st-codex-hint" id="st-codex-filter-hint">Apply this rule to the filter keys after a primary match when the switch is on.</span>
+                            </div>
+                        </div>
+                        <div class="st-codex-description-pane" id="st-codex-ed-description-pane" ${rightPanelMode === 'description' ? '' : 'hidden'}>
+                            <div class="st-codex-field st-codex-description-field">
+                                <div class="st-codex-desc-head">
+                                    <label class="st-codex-label" for="st-codex-ed-description">Description</label>
+                                    <div class="st-codex-desc-tools">
+                                        <span class="st-codex-hint st-codex-desc-count" id="st-codex-ed-desc-count">0 chars</span>
+                                        <button type="button" class="st-codex-btn st-codex-btn-ghost st-codex-btn-sm st-codex-summarize-btn" id="st-codex-ed-summarize" title="Generate a concise trigger description from Lore Content using the shared AI connection">
+                                            <i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>
+                                            <span>Summarize</span>
+                                        </button>
+                                    </div>
+                                </div>
+                                <textarea class="st-codex-textarea st-codex-description-textarea" id="st-codex-ed-description"
+                                          placeholder="Describe when or how this entry should become relevant in roleplay scenes…"
+                                          aria-describedby="st-codex-ed-description-help"></textarea>
+                                <div class="st-codex-desc-feedback" id="st-codex-ed-desc-feedback" role="status" aria-live="polite" hidden></div>
+                                <span class="st-codex-hint" id="st-codex-ed-description-help">Smart Lorebook uses this text to judge scene relevance. Native Constant, Sticky, decorators and Vectors can still activate an entry.</span>
+                                ${hasNativeDescriptionKeys ? '<p class="st-codex-hint" role="status">This entry has native keywords too. Saving combines them with any stashed keys. Description mode keeps the combined list out of keyword scans.</p>' : ''}
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -340,7 +381,7 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
                 <details class="st-codex-entry-appearance">
                     <summary>
                         <strong>Card appearance</strong>
-                        <span>Thumbnail and subtitle</span>
+                        <span>Thumbnail</span>
                         <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
                     </summary>
                     <div class="st-codex-entry-appearance-fields">
@@ -364,15 +405,6 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
                                 </div>
                             </div>
                         </div>
-                        <div>
-                            <label class="st-codex-label" for="st-codex-ed-importance">Subtitle / Importance</label>
-                            <input class="st-codex-input" id="st-codex-ed-importance" type="text"
-                                   list="st-codex-importance-list" value="${escapeHtml(visual.importanceLabel || 'Standard')}">
-                            <datalist id="st-codex-importance-list">
-                                ${IMPORTANCE_LABELS.map(label => `<option value="${escapeHtml(label)}"></option>`).join('')}
-                            </datalist>
-                            <span class="st-codex-hint">Shown under the title on the card.</span>
-                        </div>
                     </div>
                 </details>
             </div>
@@ -393,6 +425,10 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
                     <div class="st-codex-setting">
                         <span class="st-codex-setting-label"><span>Position</span></span>
                         <select class="st-codex-select st-codex-select-md" id="st-codex-ed-position">${positionOptions}</select>
+                    </div>
+                    <div class="st-codex-setting" id="st-codex-ed-outlet-wrap" ${nativeNumber(draft.position) === 7 ? '' : 'hidden'}>
+                        <label class="st-codex-setting-label" for="st-codex-ed-outlet">Outlet name</label>
+                        <input class="st-codex-input st-codex-input-sm" id="st-codex-ed-outlet" type="text" value="${escapeHtml(draft.outletName)}">
                     </div>
                     ${numberSetting('st-codex-ed-depth', 'Depth', orDefault(draft.depth, 4), 'Used by "at depth" positions', 'min="0" max="999"')}
                     ${numberSetting('st-codex-ed-order', 'Insertion order', orDefault(draft.order, 100), 'Higher = inserted later', 'min="0" max="9999"')}
@@ -465,16 +501,23 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
         </div>`;
 
     let imageJob = null;
+    let summarizeJob = null;
     const cancelImageSelection = () => {
-        const job = imageJob;
+        const img = imageJob;
         imageJob = null;
-        job?.abort();
+        img?.abort();
+    };
+    const cancelBackgroundJobs = () => {
+        cancelImageSelection();
+        const sum = summarizeJob;
+        summarizeJob = null;
+        sum?.abort();
     };
     const modal = createModal({
         title: isNew ? (duplicateOf ? 'Duplicate Codex Entry' : 'New Codex Entry') : `Edit: ${entryTitle(draft)}`,
         body,
         footer: '',
-        onClose: cancelImageSelection,
+        onClose: cancelBackgroundJobs,
         beforeClose: async () => {
             if (saving) return false;
             if (imageJob) { app.toast('Finish or cancel the thumbnail crop first.', true); return false; }
@@ -491,22 +534,29 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
     // Assign through the DOM: HTML parsing would strip one leading newline
     // from the textarea's initial text.
     const displayKeys = keys => (Array.isArray(keys) ? keys.filter(key => typeof key === 'string') : []).join(', ');
+    const effectiveKeys = getEffectiveEntryKeys(draft);
     $('#st-codex-ed-content').value = entryContent(draft);
-    $('#st-codex-ed-keys').value = displayKeys(draft.key);
-    $('#st-codex-ed-secondary').value = displayKeys(draft.keysecondary);
+    $('#st-codex-ed-keys').value = displayKeys(effectiveKeys.key);
+    $('#st-codex-ed-secondary').value = displayKeys(effectiveKeys.keysecondary);
+    $('#st-codex-ed-description').value = visual.description;
+    $('#st-codex-img-url').value = /^data:/i.test(imageValue) ? '' : imageValue;
+    $('#st-codex-ed-position').addEventListener('change', event => {
+        $('#st-codex-ed-outlet-wrap').hidden = event.target.value !== '7';
+    });
 
     // Compare actual values so reverting an edit also clears the dirty state.
     const editorState = () => JSON.stringify([
         ...Array.from(root.querySelectorAll('input:not([type="file"]), textarea, select'),
             field => [field.id, field.type === 'checkbox' ? field.checked : field.value]),
         imageValue,
+        rightPanelMode,
     ]);
     initialState = editorState();
     const fieldValue = field => field.type === 'checkbox' ? field.checked : field.value;
     const initialFields = new Map(Array.from(root.querySelectorAll('input, textarea, select'), field => [field.id, fieldValue(field)]));
     const changed = id => fieldValue($('#' + id)) !== initialFields.get(id);
     const tagDrafts = new Map();
-    const storedKeys = id => id === 'st-codex-ed-keys' ? originalEntry.key : originalEntry.keysecondary;
+    const storedKeys = id => id === 'st-codex-ed-keys' ? effectiveKeys.key : effectiveKeys.keysecondary;
     const readKeys = async field => {
         const tags = tagDrafts.get(field.id);
         if (tags?.text === field.value) return tags.keys;
@@ -623,6 +673,95 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
         });
     });
 
+    const keysPane = $('#st-codex-ed-keys-pane');
+    const descriptionPane = $('#st-codex-ed-description-pane');
+    const setRightPanelMode = mode => {
+        rightPanelMode = mode === 'description' ? 'description' : 'keys';
+        const isDescription = rightPanelMode === 'description';
+        keysPane.hidden = isDescription;
+        descriptionPane.hidden = !isDescription;
+        root.querySelectorAll('#st-codex-ed-mode-switch [data-right-mode]').forEach(button => {
+            button.setAttribute('aria-pressed', String(button.dataset.rightMode === rightPanelMode));
+        });
+    };
+    root.querySelectorAll('#st-codex-ed-mode-switch [data-right-mode]').forEach(button => {
+        button.addEventListener('click', () => setRightPanelMode(button.dataset.rightMode));
+    });
+
+    const descInput = $('#st-codex-ed-description');
+    const descCount = $('#st-codex-ed-desc-count');
+    const descFeedback = $('#st-codex-ed-desc-feedback');
+    const summarizeBtn = $('#st-codex-ed-summarize');
+    const summarySource = () => [$('#st-codex-ed-title').value, $('#st-codex-ed-content').value, descInput.value];
+    let summaryRevision = 0;
+    for (const field of [$('#st-codex-ed-title'), $('#st-codex-ed-content'), descInput]) {
+        field.addEventListener('input', () => summaryRevision++);
+    }
+
+    const updateDescCount = () => {
+        const len = descInput.value.trim().length;
+        descCount.textContent = `${len} char${len === 1 ? '' : 's'}`;
+        descCount.classList.toggle('is-long', len > 360);
+    };
+    const setDescFeedback = (message = '', tone = '') => {
+        if (!message) {
+            descFeedback.hidden = true;
+            descFeedback.className = 'st-codex-desc-feedback';
+            descFeedback.textContent = '';
+            return;
+        }
+        descFeedback.hidden = false;
+        descFeedback.className = `st-codex-desc-feedback${tone ? ` is-${tone}` : ''}`;
+        descFeedback.textContent = message;
+    };
+    descInput.addEventListener('input', () => {
+        updateDescCount();
+        if (!descFeedback.hidden) setDescFeedback('');
+    });
+    updateDescCount();
+
+    summarizeBtn.addEventListener('click', async () => {
+        const content = $('#st-codex-ed-content').value.trim();
+        if (!content) {
+            setDescFeedback('Add some Lore Content first before generating a summary.', 'error');
+            return;
+        }
+        summarizeJob?.abort();
+        const controller = new AbortController();
+        const revision = summaryRevision;
+        const source = summarySource();
+        summarizeJob = controller;
+        summarizeBtn.disabled = true;
+        summarizeBtn.querySelector('span').textContent = 'Summarizing…';
+        setDescFeedback('Generating trigger description…', 'pending');
+
+        try {
+            const result = await summarizeEntryDescription({
+                title: $('#st-codex-ed-title').value.trim(),
+                content,
+                currentDescription: descInput.value.trim(),
+                signal: controller.signal,
+            });
+            if (controller.signal.aborted || !root.isConnected) return;
+            if (revision !== summaryRevision || summarySource().some((value, index) => value !== source[index])) {
+                setDescFeedback('The draft changed while Summarize was running. Run Summarize again for the current draft.', 'pending');
+                return;
+            }
+            descInput.value = result.description;
+            descInput.dispatchEvent(new Event('input', { bubbles: true }));
+            setDescFeedback(`Generated (${result.description.length} chars · ${result.durationMs} ms). Review and click Save Entry.`, 'ok');
+        } catch (error) {
+            if (controller.signal.aborted || !root.isConnected) return;
+            setDescFeedback(error?.message || 'Could not generate a summary.', 'error');
+        } finally {
+            if (summarizeJob === controller) summarizeJob = null;
+            if (root.isConnected) {
+                summarizeBtn.disabled = false;
+                summarizeBtn.querySelector('span').textContent = 'Summarize';
+            }
+        }
+    });
+
     /* ---------------------------------------------------------------- tabs */
     const tabBody = $('.st-codex-modal-body');
     const tabScroll = new Map();
@@ -714,12 +853,15 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
     /* --------------------------------------------------------------- delete */
     $('#st-codex-ed-delete')?.addEventListener('click', async () => {
         if (saving || app.data !== data || app.worldName !== worldName) return;
-        if (!window.confirm('Delete this entry from the lorebook? This cannot be undone.')) return;
+        if (!await confirmDialog({
+            title: 'Delete this entry?', message: 'This permanently removes the entry from the lorebook.',
+            confirmLabel: 'Delete entry', danger: true,
+        })) return;
         saving = true;
         modal.inert = true;
         try {
             if (data.entries[entryKey] !== entry) throw new Error('This entry changed while the editor was open. Reload before deleting.');
-            await deleteEntry(worldName, data, originalEntry.uid);
+            await deleteEntriesByKey(worldName, data, [entryKey]);
         } catch (error) {
             console.error('[VisualLorebook] Could not delete entry', error);
             app.toast(error.message || 'Could not delete that entry.', true);
@@ -752,7 +894,6 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
             const draft = structuredClone(originalEntry);
             const title = $('#st-codex-ed-title').value.trim();
             const categoryId = $('#st-codex-ed-category').value || 'uncategorized';
-            const importance = $('#st-codex-ed-importance').value.trim();
             const safeImage = sanitizeImageSrc(imageValue);
             if (imageValue !== visual.image && imageValue && !safeImage) {
                 app.toast('Enter a valid thumbnail URL or remove it before saving.', true);
@@ -762,8 +903,8 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
             let primaryKeys, secondaryKeys;
             try {
                 [primaryKeys, secondaryKeys] = await Promise.all([
-                    changed('st-codex-ed-keys') ? readKeys($('#st-codex-ed-keys')) : originalEntry.key,
-                    changed('st-codex-ed-secondary') ? readKeys($('#st-codex-ed-secondary')) : originalEntry.keysecondary,
+                    changed('st-codex-ed-keys') ? readKeys($('#st-codex-ed-keys')) : effectiveKeys.key,
+                    changed('st-codex-ed-secondary') ? readKeys($('#st-codex-ed-secondary')) : effectiveKeys.keysecondary,
                 ]);
             } catch (error) {
                 console.error('[VisualLorebook] Could not parse trigger keys', error);
@@ -780,8 +921,15 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
 
             // Validate before the first mutation: a rejected save must not leave a
             // half-edited entry that a later unrelated save could persist.
-            if ((isNew || changed('st-codex-ed-title') || changed('st-codex-ed-keys')) && !title && !(Array.isArray(primaryKeys) && primaryKeys.some(key => typeof key === 'string' && key.trim()))) {
-                app.toast('Give the entry a title or at least one trigger key.', true);
+            const hasPrimary = Array.isArray(primaryKeys) && primaryKeys.some(key => typeof key === 'string' && key.trim());
+            const trimmedDescription = $('#st-codex-ed-description').value.trim();
+            if ((isNew || changed('st-codex-ed-title') || changed('st-codex-ed-keys') || rightPanelMode !== initialRightMode)
+                && !title
+                && !(rightPanelMode === 'keys' && hasPrimary)
+                && !(rightPanelMode === 'description' && trimmedDescription)) {
+                app.toast(rightPanelMode === 'description'
+                    ? 'Give the entry a title or description.'
+                    : 'Give the entry a title or at least one trigger key.', true);
                 return;
             }
 
@@ -807,6 +955,12 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
             setField('disable', 'enabled', field => !field.checked);
             if (changed('st-codex-ed-strategy')) applyStrategy(draft, $('#st-codex-ed-strategy').value);
             setField('position', 'position', field => Number(field.value) || 0);
+            setField('outletName', 'outlet', trimmed);
+            if (Number(draft.position) === 7 && (isNew || changed('st-codex-ed-position') || changed('st-codex-ed-outlet'))
+                && (typeof draft.outletName !== 'string' || !draft.outletName.trim())) {
+                app.toast('Give the Outlet position an outlet name.', true);
+                return;
+            }
             setField('depth', 'depth', number(0));
             setField('order', 'order', number(0));
             setField('probability', 'probability', number(0, 0, 100));
@@ -836,13 +990,31 @@ export function openEntryEditor(app, entry, defaultCategoryId, { duplicateOf } =
             setField('matchCreatorNotes', 'match-creator', checked);
 
             const categoryChanged = changed('st-codex-ed-category');
+            const descriptionChanged = changed('st-codex-ed-description');
+            const modeChanged = rightPanelMode !== initialRightMode;
+            const keysChanged = changed('st-codex-ed-keys') || changed('st-codex-ed-secondary');
+            const hasNativeKeysToIsolate = (Array.isArray(draft.key) && draft.key.length > 0)
+                || (Array.isArray(draft.keysecondary) && draft.keysecondary.length > 0);
             const visualPatch = {
                 ...(categoryChanged ? {categoryId} : {}),
                 ...(imageValue !== visual.image ? {image: safeImage} : {}),
-                ...(changed('st-codex-ed-importance') ? {importanceLabel: importance} : {}),
+                ...(descriptionChanged ? {description: $('#st-codex-ed-description').value} : {}),
                 ...(categoryChanged || isNew ? { sortOrder: nextSortOrder(data, categoryId) } : {}),
             };
             if (Object.keys(visualPatch).length) setEntryVisual(draft, visualPatch);
+            if (rightPanelMode === 'description' && (modeChanged || isNew || keysChanged || hasNativeKeysToIsolate || descriptionChanged)) {
+                applyTriggerModeKeys(draft, {
+                    triggerMode: 'description',
+                    key: primaryKeys,
+                    keysecondary: secondaryKeys,
+                });
+            } else if (rightPanelMode === 'keys' && (modeChanged || visual.stashedKey !== null || visual.stashedKeySecondary !== null)) {
+                applyTriggerModeKeys(draft, {
+                    triggerMode: 'keys',
+                    key: primaryKeys,
+                    keysecondary: secondaryKeys,
+                });
+            }
 
             if (isNew) {
                 draft.uid = freeUid(data);
@@ -916,11 +1088,15 @@ async function commitCategoryChange(app, mutate) {
 
 export function openCategoryManager(app) {
     if (!app.data || app.busy || document.querySelector('.st-codex-modal-backdrop')) return;
+    const original = app.data;
+    const draft = { ...original, entries: { ...original.entries } };
+    if (Object.hasOwn(original, 'extensions')) draft.extensions = structuredClone(original.extensions);
     let selectedId = null;
+    let dirty = false;
 
     const counts = () => {
         const map = new Map();
-        for (const entry of Object.values(app.data?.entries || {})) {
+        for (const { entry } of entriesOf(draft)) {
             const id = getEntryVisual(entry).categoryId;
             map.set(id, (map.get(id) || 0) + 1);
         }
@@ -945,30 +1121,46 @@ export function openCategoryManager(app) {
         </div>
         <div class="st-codex-modal-foot">
             <div class="st-codex-foot-spacer"></div>
-            <button class="st-codex-btn st-codex-btn-primary" id="st-codex-cat-done" type="button">Done</button>
+            <button class="st-codex-btn st-codex-btn-primary" id="st-codex-cat-done" type="button">Save categories</button>
         </div>`;
 
     const modal = createModal({ title: 'Manage Categories', body, small: true,
         beforeClose: async () => {
             if (app.busy) return false;
-            if (!hasBookChanges(app.data)) return true;
-            modal.inert = true;
-            try { return await app.saveBeforeLeaving(); }
-            finally { modal.inert = false; }
+            if (!dirty) return true;
+            const choice = await unsavedChangesDialog('category manager');
+            return choice === 'discard' || (choice === 'save' && await saveManager());
         },
     });
-    modal.__hasUnsavedChanges = () => hasBookChanges(app.data);
+    modal.__hasUnsavedChanges = () => dirty;
     const root = modal.querySelector('.st-codex-modal');
     const $ = selector => root.querySelector(selector);
     const listEl = $('#st-codex-cat-list');
-    const changeCategory = (id, patch) => {
-        try { updateCategory(app.data, id, patch); app.save(); }
-        catch (error) { app.toast(error.message || 'Could not update this category.', true); }
+    const saveManager = async () => {
+        if (!dirty) return true;
+        if (app.data !== original || app.busy) return false;
+        const saved = await commitCategoryChange(app, candidate => {
+            candidate.entries = draft.entries;
+            candidate.extensions = draft.extensions;
+        });
+        if (saved) dirty = false;
+        return saved;
     };
+    const stage = change => {
+        try {
+            if (change(draft) === false) return false;
+            dirty = true;
+            return true;
+        } catch (error) {
+            app.toast(error.message || 'Could not update this category.', true);
+            return false;
+        }
+    };
+    const changeCategory = (id, patch) => stage(data => updateCategory(data, id, patch));
 
     const paint = () => {
         const map = counts();
-        listEl.innerHTML = app.categories
+        listEl.innerHTML = getCategories(draft)
             .map(cat => `
                 <div class="st-codex-cat-row ${cat.id === selectedId ? 'st-codex-cat-active' : ''}"
                      data-id="${escapeHtml(cat.id)}" draggable="true">
@@ -998,11 +1190,13 @@ export function openCategoryManager(app) {
             const nameInput = row.querySelector('.st-codex-cat-name');
             const removeBtn = row.querySelector('.st-codex-cat-remove');
 
-            row.addEventListener('mousedown', () => {
+            const selectRow = () => {
                 selectedId = id;
                 listEl.querySelectorAll('.st-codex-cat-row').forEach(item => item.classList.remove('st-codex-cat-active'));
                 row.classList.add('st-codex-cat-active');
-            });
+            };
+            row.addEventListener('mousedown', selectRow);
+            row.addEventListener('focusin', selectRow);
 
             colorInput?.addEventListener('input', () => {
                 changeCategory(id, { color: colorInput.value });
@@ -1014,9 +1208,7 @@ export function openCategoryManager(app) {
                 const valid = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(value);
                 hexInput.classList.toggle('st-codex-invalid', !valid);
                 if (!valid) return;
-                const normalized = value.length === 4
-                    ? `#${value[1]}${value[1]}${value[2]}${value[2]}${value[3]}${value[3]}`
-                    : value.toLowerCase();
+                const normalized = sanitizeColor(value);
                 changeCategory(id, { color: normalized });
                 if (colorInput) colorInput.value = normalized;
             });
@@ -1025,15 +1217,12 @@ export function openCategoryManager(app) {
                 changeCategory(id, { name: nameInput.value });
             });
 
-            nameInput?.addEventListener('change', () => {
-                app.render();
-                paint();
-            });
-
             removeBtn?.addEventListener('click', async () => {
-                if (!window.confirm('Delete this category? Its entries move to Uncategorized.')) return;
-                const saved = await commitCategoryChange(app, data => removeCategory(data, id));
-                if (!saved) { paint(); return; }
+                if (!await confirmDialog({
+                    title: 'Delete this category?', message: 'Its entries will move to Uncategorized.',
+                    confirmLabel: 'Delete category', danger: true,
+                })) return;
+                if (!stage(data => removeCategory(data, id))) return;
                 if (selectedId === id) selectedId = null;
                 paint();
             });
@@ -1053,16 +1242,16 @@ export function openCategoryManager(app) {
                 if (!dragged || dragged === row.dataset.id) return;
                 event.preventDefault();
             });
-            row.addEventListener('drop', async event => {
+            row.addEventListener('drop', event => {
                 event.preventDefault();
                 if (!dragged || dragged === row.dataset.id) return;
-                const cats = [...app.categories];
+                const cats = getCategories(draft);
                 const from = cats.findIndex(cat => cat.id === dragged);
                 const to = cats.findIndex(cat => cat.id === row.dataset.id);
                 if (from === -1 || to === -1) return;
                 const [moved] = cats.splice(from, 1);
                 cats.splice(to, 0, moved);
-                await commitCategoryChange(app, data => setCategories(data, cats));
+                stage(data => setCategories(data, cats));
                 paint();
             });
         });
@@ -1081,17 +1270,16 @@ export function openCategoryManager(app) {
             return;
         }
         changeCategory(selectedId, { color: swatch.dataset.color });
-        app.render();
         paint();
     });
 
-    $('#st-codex-cat-add').addEventListener('click', async () => {
-        await commitCategoryChange(app, data => { selectedId = addCategory(data, 'New Category').id; });
+    $('#st-codex-cat-add').addEventListener('click', () => {
+        stage(data => { selectedId = addCategory(data, 'New Category').id; });
         paint();
     });
 
-    $('#st-codex-cat-done').addEventListener('click', () => {
-        modal.__close();
+    $('#st-codex-cat-done').addEventListener('click', async () => {
+        if (await saveManager()) modal.__forceClose();
     });
 
     paint();
@@ -1109,8 +1297,7 @@ export function openCategoryEditor(app, categoryId) {
     if (!category || !app.data) return;
 
     const locked = Boolean(category.locked);
-    const count = Object.values(app.data.entries || {})
-        .filter(entry => getEntryVisual(entry).categoryId === categoryId).length;
+    const count = entriesOf(app.data).filter(({ entry }) => getEntryVisual(entry).categoryId === categoryId).length;
 
     let color = category.color;
 
@@ -1185,9 +1372,7 @@ export function openCategoryEditor(app, categoryId) {
         const valid = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(raw);
         hex.classList.toggle('st-codex-invalid', !valid);
         if (!valid) return;
-        const normalized = raw.length === 4
-            ? `#${raw[1]}${raw[1]}${raw[2]}${raw[2]}${raw[3]}${raw[3]}`
-            : raw.toLowerCase();
+        const normalized = sanitizeColor(raw);
         color = normalized;
         if (swatch) swatch.value = normalized;
     });

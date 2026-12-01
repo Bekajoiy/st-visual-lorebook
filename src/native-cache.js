@@ -9,6 +9,8 @@ export function observeNativeCache(cache, host = globalThis) {
         || typeof host.fetch !== 'function') return null;
 
     const set = cache.set;
+    const remove = cache.delete;
+    const clear = cache.clear;
     const fetch = host.fetch;
     const reads = new WeakMap();
     const publications = new WeakMap();
@@ -16,8 +18,31 @@ export function observeNativeCache(cache, host = globalThis) {
     const inFlight = new Map();
     const uncertain = new Set();
     const revisions = new Map();
+    let revision = 0;
     const current = name => Map.prototype.get.call(cache, name);
-    const advance = name => revisions.set(name, (revisions.get(name) ?? 0) + 1);
+    const advance = name => revisions.set(name, ++revision);
+
+    function forget(name) {
+        pending.delete(name);
+        inFlight.delete(name);
+        uncertain.delete(name);
+        revisions.delete(name);
+    }
+
+    cache.delete = function (name) {
+        if (this === cache) forget(name);
+        return remove.call(this, name);
+    };
+
+    cache.clear = function () {
+        if (this === cache) {
+            pending.clear();
+            inFlight.clear();
+            uncertain.clear();
+            revisions.clear();
+        }
+        return clear.call(this);
+    };
 
     function publish(name, value, saved = JSON.stringify(value)) {
         const snapshot = structuredClone(value);
@@ -63,26 +88,33 @@ export function observeNativeCache(cache, host = globalThis) {
         }
 
         const publication = pending.get(name);
+        if (publication) delete publication.acknowledged;
         const sent = JSON.stringify(payload.data);
         advance(name);
-        inFlight.set(name, (inFlight.get(name) ?? 0) + 1);
+        let writes = inFlight.get(name);
+        if (!writes) inFlight.set(name, writes = { count: 0, latest: 0 });
+        const sequence = ++writes.latest;
+        writes.count++;
+        const tracked = () => inFlight.get(name) === writes;
         return request.then(async response => {
             if (!response.ok) return response;
             try {
                 const result = await response.clone().json();
+                if (!tracked()) return response;
                 if (result?.ok !== true) uncertain.add(name);
-                else if (publication && pending.get(name) === publication) {
-                    publication.acknowledged = sent;
+                else {
+                    if (writes.latest === sequence) uncertain.delete(name);
+                    if (publication && pending.get(name) === publication && writes.latest === sequence) {
+                        publication.acknowledged = sent;
+                    }
                 }
-            } catch { uncertain.add(name); }
+            } catch { if (tracked()) uncertain.add(name); }
             return response;
         }, error => {
-            uncertain.add(name);
+            if (tracked()) uncertain.add(name);
             throw error;
         }).finally(() => {
-            const count = inFlight.get(name) - 1;
-            if (count) inFlight.set(name, count);
-            else inFlight.delete(name);
+            if (tracked() && --writes.count === 0) inFlight.delete(name);
         });
     };
 
@@ -104,6 +136,7 @@ export function observeNativeCache(cache, host = globalThis) {
             if (publication && publication.value === value && publication.acknowledged !== undefined
                 && JSON.stringify(value) === publication.acknowledged) {
                 pending.delete(name);
+                uncertain.delete(name);
                 if (current(name) === value) publish(name, value);
             }
         },

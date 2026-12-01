@@ -92,7 +92,7 @@ function fillPreview(body, entry, type) {
 }
 
 /** Share a single top-layer panel across the cards and build its contents on demand. */
-export function installCardPreviews(root, getEntry) {
+export function installCardPreviews(root, getEntry, backdrop) {
     const panel = node('section', null, 'st-codex-card-popover');
     const heading = node('h3');
     const body = node('div', null, 'st-codex-preview-body');
@@ -253,6 +253,8 @@ export function installCardPreviews(root, getEntry) {
         document.addEventListener('pointerout', trackHover, capture);
         document.addEventListener('pointermove', trackHover, capture);
         document.addEventListener('pointerdown', event => {
+            // A backdrop gesture goes through Codex's dismissal guard first.
+            if (pinned && event.target === backdrop) return;
             if (!insidePreview(event.target) && !triggerFor(event.target)) close();
         }, capture);
         document.addEventListener('keydown', event => {
@@ -309,5 +311,13 @@ export function installCardPreviews(root, getEntry) {
         if (trigger) show(trigger, true);
     });
     dismiss.addEventListener('click', () => close(true));
-    return { close };
+    return {
+        close,
+        isPinned: () => pinned,
+        dismissPinned() {
+            if (!pinned) return false;
+            close(true);
+            return true;
+        },
+    };
 }

@@ -30,8 +30,6 @@ export const PALETTE = [
     { name: 'Slate', color: '#94a3b8' },
 ];
 
-export const IMPORTANCE_LABELS = ['Critical', 'Important', 'Standard', 'Supplementary'];
-
 export const STRATEGIES = [
     { value: 'constant', label: 'Constant' },
     { value: 'normal', label: 'Normal' },
@@ -95,9 +93,8 @@ async function resolveApi(name) {
 
 export async function listWorlds() {
     const context = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
-    if (context && Array.isArray(context.world_names) && context.world_names.length) {
-        return [...context.world_names];
-    }
+    const names = context?.getWorldInfoNames?.();
+    if (Array.isArray(names) && names.length) return [...names];
     const mod = await wiModule();
     if (Array.isArray(mod.world_names)) {
         return [...mod.world_names];
@@ -134,7 +131,7 @@ function validateBook(data) {
 
 class UnconfirmedSaveError extends Error {}
 
-async function requestJson(path, body, label, saving = false) {
+async function requestJson(path, body, label, saving = false, signal) {
     const getRequestHeaders = await resolveApi('getRequestHeaders');
     const headers = getRequestHeaders();
     const controller = new AbortController();
@@ -142,7 +139,8 @@ async function requestJson(path, body, label, saving = false) {
     let response;
     try {
         response = await fetch(path, {
-            method: 'POST', headers, body, cache: 'no-store', signal: controller.signal,
+            method: 'POST', headers, body, cache: 'no-store',
+            signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
         });
         if (!response.ok) throw new Error(`${label} failed (HTTP ${response.status}).`);
         return await response.json();
@@ -156,26 +154,30 @@ async function requestJson(path, body, label, saving = false) {
     }
 }
 
-async function readFileNames() {
-    const worlds = await requestJson('/api/worldinfo/list', '{}', 'Listing lorebooks');
+async function readFileNames(signal) {
+    const worlds = await requestJson('/api/worldinfo/list', '{}', 'Listing lorebooks', false, signal);
     if (!Array.isArray(worlds)) throw new Error('Invalid lorebook listing.');
     return worlds.map(world => world?.file_id).filter(name => typeof name === 'string');
 }
 
-async function readStoredBook(name, creating = false) {
-    const data = await requestJson('/api/worldinfo/get', JSON.stringify({ name }), 'Reading lorebook');
+async function readStoredBook(name, creating = false, signal) {
+    const data = await requestJson('/api/worldinfo/get', JSON.stringify({ name }), 'Reading lorebook', false, signal);
     validateBook(data);
     const json = JSON.stringify(data);
     // The host returns this exact JSON for a missing file. Only that response
     // requires a library scan. Creation also checks case variants explicitly.
     if (json === EMPTY_BOOK_JSON) {
-        const names = await readFileNames();
+        const names = await readFileNames(signal);
         const exists = creating
             ? names.some(file => file.toLowerCase() === name.toLowerCase())
             : names.includes(name);
         if (!exists) return null;
     }
     return { data, json };
+}
+
+export async function readBookForRouting(name, signal) {
+    return (await readStoredBook(name, false, signal))?.data ?? null;
 }
 
 function nativeCacheDiffers(cache, name, json) {
@@ -226,10 +228,8 @@ export async function saveBook(name, data) {
     if (!name || !data) return false;
     validateBook(data);
     const key = name.toLowerCase();
-    // The serialized snapshot is also the request payload and saved baseline.
-    const json = JSON.stringify(data);
     const previous = saveQueues.get(key) || Promise.resolve();
-    const run = previous.then(() => writeBook(name, key, data, json));
+    const run = previous.then(() => writeBook(name, key, data, JSON.stringify(data)));
     // Store a settled-safe tail so one rejection cannot poison later saves.
     const tail = run.catch(() => {}).finally(() => {
         if (saveQueues.get(key) === tail) saveQueues.delete(key);
@@ -262,7 +262,11 @@ async function writeBook(name, key, data, json) {
     if (nativeCacheDiffers(mod.worldInfoCache, name, baseline.json)) {
         throw new Error('SillyTavern has pending or different native edits. Keep your draft, then finish or retry the save in the native World Info editor. Reopen Codex to load the saved version.');
     }
+    if (json === baseline.json) return true;
     const nativeRevision = nativeCacheGuard?.revision(name);
+    const originalData = data.originalData;
+    const mirrored = syncConvertedBook(mod, originalData, baseline.json, json);
+    if (mirrored) json = JSON.stringify({ ...JSON.parse(json), originalData: mirrored });
     // ST's saveWorldInfo currently ignores HTTP errors and publishes to the cache
     // before the request succeeds. Use the same atomic server endpoint, checking
     // its acknowledgement before publishing to the native cache/event bus.
@@ -284,6 +288,7 @@ async function writeBook(name, key, data, json) {
     }
     baseline.json = json;
     baseline.nativeChanges = false;
+    if (mirrored && data.originalData === originalData) data.originalData = mirrored;
     const payload = JSON.parse(json);
     if (nativeCacheGuard) nativeCacheGuard.publish(name, payload);
     else mod.worldInfoCache.set(name, JSON.parse(json));
@@ -291,6 +296,41 @@ async function writeBook(name, key, data, json) {
     void notifyBookSaved(context, name, payload);
     void refreshNativeEditor(name);
     return true;
+}
+
+function syncConvertedBook(mod, originalData, previousJson, nextJson) {
+    if (!Array.isArray(originalData?.entries) || !previousJson || !mod.originalWIDataKeyMap || !mod.setWIOriginalDataValue) return null;
+    const previous = indexEntries(JSON.parse(previousJson));
+    const next = indexEntries(JSON.parse(nextJson));
+    const paths = Object.entries(mod.originalWIDataKeyMap);
+    let changed = false;
+    const entries = originalData.entries.flatMap(original => {
+        const uid = entryUid(original);
+        const before = uid && previous.get(uid);
+        if (!before) return [original];
+        if (!next.has(uid)) {
+            changed = true;
+            return [];
+        }
+        const after = next.get(uid);
+        if (!after) return [original];
+        const edits = [];
+        for (const [field, path] of paths) {
+            const oldValue = field === 'enabled' ? !before.disable : before[field];
+            const value = field === 'enabled' ? !after.disable : after[field];
+            if (JSON.stringify(oldValue) !== JSON.stringify(value)) edits.push([path, value]);
+        }
+        const visual = after.extensions?.[SCHEMA_KEY];
+        if (JSON.stringify(before.extensions?.[SCHEMA_KEY]) !== JSON.stringify(visual)) {
+            edits.push([`extensions.${SCHEMA_KEY}`, visual]);
+        }
+        if (!edits.length) return [original];
+        const updated = structuredClone(original);
+        for (const [path, value] of edits) mod.setWIOriginalDataValue({ originalData: { entries: [updated] } }, updated.uid, path, value);
+        changed = true;
+        return [updated];
+    });
+    return changed ? { ...originalData, entries } : null;
 }
 
 async function notifyBookSaved(context, name, payload) {
@@ -356,10 +396,6 @@ export async function createBook(name) {
     });
     if (Array.isArray(mod.world_names) && !mod.world_names.includes(clean)) {
         mod.world_names.push(clean);
-    }
-    const context = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
-    if (context && Array.isArray(context.world_names) && !context.world_names.includes(clean)) {
-        context.world_names.push(clean);
     }
     return clean;
 }
@@ -514,11 +550,79 @@ export function getEntryVisual(entry) {
     return {
         categoryId: typeof raw.categoryId === 'string' && raw.categoryId ? raw.categoryId : 'uncategorized',
         image: typeof raw.image === 'string' ? raw.image : '',
-        importanceLabel: typeof raw.importanceLabel === 'string' && raw.importanceLabel ? raw.importanceLabel : '',
+        description: typeof raw.description === 'string' ? raw.description : '',
+        triggerMode: raw.triggerMode === 'description' ? 'description' : 'keys',
+        stashedKey: Array.isArray(raw.stashedKey) ? raw.stashedKey.filter(v => typeof v === 'string') : null,
+        stashedKeySecondary: Array.isArray(raw.stashedKeySecondary) ? raw.stashedKeySecondary.filter(v => typeof v === 'string') : null,
         linkedEntryUids: Array.isArray(raw.linkedEntryUids) ? raw.linkedEntryUids
             .filter(uid => typeof uid === 'string' || Number.isSafeInteger(uid)).map(String) : [],
         sortOrder: Number.isFinite(raw.sortOrder) ? raw.sortOrder : 0,
     };
+}
+
+function normalizeKeyList(keys) {
+    if (!Array.isArray(keys)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of keys) {
+        if (typeof item !== 'string') continue;
+        const value = item.trim();
+        if (!value || seen.has(value)) continue;
+        seen.add(value);
+        out.push(value);
+    }
+    return out;
+}
+
+/**
+ * Returns the entry's effective trigger keys, recovering keys stashed in
+ * `extensions.visual_lorebook` when the entry is in `description` mode.
+ */
+export function getEffectiveEntryKeys(entry) {
+    const nativeKey = normalizeKeyList(entry?.key);
+    const nativeSec = normalizeKeyList(entry?.keysecondary);
+    const visual = getEntryVisual(entry);
+    const effective = (native, stashed) => visual.triggerMode === 'description'
+        ? normalizeKeyList([...native, ...(stashed || [])])
+        : (native.length ? native : normalizeKeyList(stashed));
+    return {
+        key: effective(nativeKey, visual.stashedKey),
+        keysecondary: effective(nativeSec, visual.stashedKeySecondary),
+    };
+}
+
+/**
+ * Synchronizes native `key` / `keysecondary` with `triggerMode`:
+ * - `description` mode stashes keys in `extensions.visual_lorebook` and clears
+ *   native arrays so SillyTavern's keyword scanner never triggers stale keywords.
+ * - `keys` mode restores keys to native arrays and removes stashed metadata.
+ */
+export function applyTriggerModeKeys(entry, { triggerMode, key, keysecondary } = {}) {
+    if (!entry) return;
+    const mode = triggerMode === 'description' ? 'description' : 'keys';
+    const effective = getEffectiveEntryKeys(entry);
+    const nextKey = Array.isArray(key) ? normalizeKeyList(key) : effective.key;
+    const nextSec = Array.isArray(keysecondary) ? normalizeKeyList(keysecondary) : effective.keysecondary;
+
+    if (mode === 'description') {
+        entry.key = [];
+        entry.keysecondary = [];
+        setEntryVisual(entry, {
+            triggerMode: 'description',
+            stashedKey: nextKey,
+            stashedKeySecondary: nextSec,
+        });
+        return;
+    }
+
+    entry.key = nextKey;
+    entry.keysecondary = nextSec;
+    setEntryVisual(entry, { triggerMode: 'keys' });
+    const raw = entry.extensions?.[SCHEMA_KEY];
+    if (isRecord(raw)) {
+        delete raw.stashedKey;
+        delete raw.stashedKeySecondary;
+    }
 }
 
 export function setEntryVisual(entry, patch) {
@@ -561,7 +665,12 @@ export function sortedEntries(data) {
         const va = getEntryVisual(a.entry).sortOrder;
         const vb = getEntryVisual(b.entry).sortOrder;
         if (va !== vb) return va - vb;
-        return Number(entryUid(a.entry) || a.key) - Number(entryUid(b.entry) || b.key);
+        const aId = entryUid(a.entry) || a.key;
+        const bId = entryUid(b.entry) || b.key;
+        const aNumber = Number(aId);
+        const bNumber = Number(bId);
+        if (Number.isFinite(aNumber) !== Number.isFinite(bNumber)) return Number.isFinite(aNumber) ? -1 : 1;
+        return (Number.isFinite(aNumber) ? aNumber - bNumber : aId.localeCompare(bId)) || a.key.localeCompare(b.key);
     });
     return list;
 }
@@ -580,6 +689,8 @@ export function nextSortOrder(data, categoryId) {
 export function entryTitle(entry) {
     const comment = typeof entry?.comment === 'string' ? entry.comment.trim() : '';
     if (comment) return comment;
+    const visual = getEntryVisual(entry);
+    if (visual.triggerMode === 'description' && visual.description.trim()) return truncate(visual.description, 48);
     const keys = Array.isArray(entry?.key) ? entry.key.filter(key => typeof key === 'string' && key.trim()) : [];
     if (keys.length) return keys[0];
     const content = typeof entry?.content === 'string' ? entry.content.trim() : '';
@@ -589,14 +700,6 @@ export function entryTitle(entry) {
 
 export function entryContent(entry) {
     return typeof entry?.content === 'string' ? entry.content : '';
-}
-
-export function entrySubtitle(entry) {
-    const visual = getEntryVisual(entry);
-    if (visual.importanceLabel) return visual.importanceLabel;
-    if (entry?.constant) return 'Constant';
-    if (entry?.vectorized) return 'Vectorized';
-    return 'Standard';
 }
 
 export function strategyOf(entry) {
@@ -673,7 +776,6 @@ export function blankEntry(data, categoryId) {
             [SCHEMA_KEY]: {
                 categoryId: categoryId || 'uncategorized',
                 image: '',
-                importanceLabel: 'Standard',
                 linkedEntryUids: [],
                 sortOrder: nextSortOrder(data, categoryId || 'uncategorized'),
             },
@@ -712,11 +814,10 @@ export async function createEntry(worldName, data, categoryId) {
         if (!entry.extensions || typeof entry.extensions !== 'object') entry.extensions = {};
     }
 
-    entry.extensions[SCHEMA_KEY] = {
-        ...getEntryVisual(entry),
+    setEntryVisual(entry, {
         categoryId: categoryId || 'uncategorized',
         sortOrder: nextSortOrder(data, categoryId || 'uncategorized'),
-    };
+    });
 
     const key = String(entry.uid);
     data.entries[key] = entry;
@@ -738,10 +839,21 @@ export async function deleteEntries(worldName, data, uids) {
     const index = indexEntries(data);
     const targets = [...wanted].map(uid => index.get(uid));
     if (targets.some(entry => !entry)) throw new Error('An entry is missing or has an ambiguous UID. Reload before deleting.');
+    return deleteEntryRecords(worldName, data, new Set(targets));
+}
+
+export async function deleteEntriesByKey(worldName, data, keys) {
+    const targets = keys.map(key => getEntryByKey(data, key));
+    if (targets.some(entry => !entry)) throw new Error('An entry is missing. Reload before deleting.');
+    return deleteEntryRecords(worldName, data, new Set(targets));
+}
+
+async function deleteEntryRecords(worldName, data, targetSet) {
     const original = data.entries;
-    const targetSet = new Set(targets);
     const updated = {...original};
     for (const [key, entry] of Object.entries(updated)) if (targetSet.has(entry)) delete updated[key];
+    const wanted = new Set([...targetSet].map(entryUid).filter(Boolean));
+    for (const { entry } of entriesOf({ entries: updated })) wanted.delete(entryUid(entry));
     for (const [key, entry] of Object.entries(updated)) {
         if (!isRecord(entry)) continue;
         const links = entry.extensions?.[SCHEMA_KEY]?.linkedEntryUids;
@@ -757,17 +869,28 @@ export async function deleteEntries(worldName, data, uids) {
     catch (error) { if (data.entries === updated) data.entries = original; throw error; }
 }
 
+export function getEntryByKey(data, key) {
+    const entries = data?.entries;
+    const entry = entries && Object.hasOwn(entries, key) ? entries[key] : null;
+    return isRecord(entry) ? entry : null;
+}
+
 /** Flips the native `disable` flag on one entry and persists immediately. */
-export async function setEntryDisabled(worldName, data, uid, disabled) {
-    const entry = findEntry(data, uid);
+const disableRevisions = new WeakMap();
+
+export async function setEntryDisabled(worldName, data, uid, disabled, entryKey) {
+    const entry = entryKey === undefined ? findEntry(data, uid) : getEntryByKey(data, entryKey);
     if (!entry) return null;
-    const hadFlag = Object.hasOwn(entry, 'disable');
-    const previous = entry.disable;
+    const key = entryKey ?? entriesOf(data).find(item => item.entry === entry)?.key;
+    const revision = {};
+    disableRevisions.set(entry, revision);
     entry.disable = Boolean(disabled);
     try { await saveBook(worldName, data); }
     catch (error) {
-        if (entry.disable === Boolean(disabled)) {
-            if (hadFlag) entry.disable = previous;
+        if (disableRevisions.get(entry) === revision) {
+            const baseline = baselines.get(data)?.json;
+            const saved = baseline && getEntryByKey(JSON.parse(baseline), key);
+            if (saved && Object.hasOwn(saved, 'disable')) entry.disable = saved.disable;
             else delete entry.disable;
         }
         throw error;
@@ -880,8 +1003,9 @@ export async function imageFromClipboardEvent(event) {
  * (and leak a request) from a hostile lorebook, so only hex triplets are kept.
  */
 export function sanitizeColor(value, fallback = '#8b8b96') {
-    const raw = typeof value === 'string' ? value.trim() : '';
-    return /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(raw) ? raw.toLowerCase() : fallback;
+    const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    if (/^#[0-9a-f]{3}$/.test(raw)) return '#' + [...raw.slice(1)].map(digit => digit.repeat(2)).join('');
+    return /^#[0-9a-f]{6}$/.test(raw) ? raw : fallback;
 }
 
 /**

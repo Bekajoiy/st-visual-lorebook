@@ -1,9 +1,9 @@
 /**
- * ui.js — the full-screen Codex dashboard.
+ * ui.js — the Codex dashboard and its backdrop.
  *
  * Layout: header · collapsible left rail (library filters/stats) · main column
- * (filter pills, card sections, selection bar) · collapsible right rail
- * (selection, sorting, display options).
+ * (bulk edit toolbar, card sections) · collapsible right rail
+ * (selection and Smart Lorebook).
  *
  * Owns all view state and persists every mutation through store.js.
  */
@@ -11,16 +11,17 @@
 import {
     createBook,
     countContentTokens,
-    deleteEntries,
+    deleteEntriesByKey,
     entryContent,
-    entrySubtitle,
     entryTitle,
     entryUid,
+    entriesOf,
     escapeHtml,
     findEntry,
     getActiveWorldName,
     getCategories,
     getEntryVisual,
+    getEntryByKey,
     hasBookChanges,
     hadNativeChangesOnLoad,
     isBookStale,
@@ -37,9 +38,12 @@ import {
     truncate,
     updateCategory,
 } from './store.js';
-import { openEntryEditor, openCategoryManager, openCategoryEditor, confirmDialog, setModalCloseHook } from './editor.js';
-import { installDragDrop } from './dragdrop.js';
+import { openEntryEditor, openCategoryManager, openCategoryEditor, confirmDialog, createModal, setModalCloseHook } from './editor.js';
+import { installDragDrop, isDragDropActive } from './dragdrop.js';
 import { installCardPreviews } from './previews.js';
+import { describeSmartConnection } from './smart-ai.js';
+import { openSmartLorebookModal } from './smart-modal.js';
+import { getSmartRuntimeState, getSmartSettings, subscribeSmartState, updateSmartSettings } from './smart-settings.js';
 
 const PREFS_KEY = 'st-codex-ui-prefs-v2';
 
@@ -47,7 +51,6 @@ export const state = {
     worldName: '',
     data: null,
     categories: [],
-    activeCategory: 'all',
     search: '',
     statusFilter: 'all',
     showEmptyCategories: true,
@@ -71,7 +74,6 @@ let searchTimer = null;
 let pendingSaves = 0;
 let autosaveWaiting = false;
 let saveRevision = 0;
-let lastRenderedCount = 0;
 let pendingReload = false;
 let openBookGeneration = 0;
 let toastEl = null;
@@ -86,7 +88,7 @@ const tokenAttempts = new Map();
 let tokenTimer = null;
 let tokenPromise = null;
 let mobileRail = null;
-let sorting = false;
+let smartUnsubscribe = null;
 let cardPreviews;
 
 /* ----------------------------------------------------------- view options */
@@ -134,7 +136,7 @@ export const app = {
     get categories() {
         return state.categories;
     },
-    get busy() { return pendingSaves > 0 || bulkSaving || sorting || state.loading; },
+    get busy() { return pendingSaves > 0 || bulkSaving || state.loading; },
     save,
     saveNow: flushSave,
     saveBeforeLeaving,
@@ -161,15 +163,19 @@ export function mount() {
     const overlay = document.createElement('div');
     overlay.className = 'st-codex-overlay st-codex-hidden';
     overlay.id = 'st-codex-overlay';
-    overlay.innerHTML = `
+    const shell = document.createElement('div');
+    shell.className = 'st-codex-window';
+    shell.innerHTML = `
         <div class="st-codex-header">
             <div class="st-codex-brand">
                 <i class="fa-solid fa-book-atlas"></i><span>Codex</span>
             </div>
-            <select class="st-codex-world-select" id="st-codex-world-select" title="Select a lorebook"></select>
-            <button class="st-codex-btn st-codex-icon-only" id="st-codex-new-book" title="Create a new lorebook">
-                <i class="fa-solid fa-plus"></i>
-            </button>
+            <div class="st-codex-world-group">
+                <select class="st-codex-world-select" id="st-codex-world-select" title="Select a lorebook" aria-label="Select a lorebook"></select>
+                <button class="st-codex-btn st-codex-icon-only" id="st-codex-new-book" type="button" title="Create a new lorebook" aria-label="Create a new lorebook">
+                    <i class="fa-solid fa-plus"></i>
+                </button>
+            </div>
             <div class="st-codex-search">
                 <i class="fa-solid fa-magnifying-glass"></i>
                 <input type="text" id="st-codex-search" placeholder="Search titles, content or trigger keys…" autocomplete="off" />
@@ -177,6 +183,9 @@ export function mount() {
             <div class="st-codex-header-actions">
                 <button class="st-codex-btn" id="st-codex-manage-categories" title="Manage categories" aria-label="Manage categories">
                     <i class="fa-solid fa-tags"></i><span>Manage Categories</span>
+                </button>
+                <button class="st-codex-btn st-codex-btn-ghost st-codex-icon-only" id="st-codex-native-drawer" type="button" title="Open native World Info drawer" aria-label="Open native World Info drawer" hidden>
+                    <i class="fa-solid fa-book-atlas" aria-hidden="true"></i>
                 </button>
                 <button class="st-codex-btn st-codex-icon-only" id="st-codex-close" title="Close (Esc)">
                     <i class="fa-solid fa-xmark"></i>
@@ -220,23 +229,26 @@ export function mount() {
             </aside>
 
             <section class="st-codex-main">
-                <div class="st-codex-main-tools">
+                <div class="st-codex-toolbar" id="st-codex-toolbar" role="toolbar" aria-label="Dashboard controls">
                     <button class="st-codex-btn st-codex-btn-sm" id="st-codex-bulk-edit" type="button" aria-pressed="false" aria-controls="st-codex-selbar">Bulk edit</button>
-                    <span class="st-codex-hint" id="st-codex-bulk-hint">Move, enable or disable multiple entries.</span>
+                    <span class="st-codex-hint st-codex-bulk-hint" id="st-codex-bulk-hint">Move, enable or disable multiple entries.</span>
+                    <div class="st-codex-selbar" id="st-codex-selbar" hidden>
+                        <span class="st-codex-selcount" id="st-codex-selcount">0 selected</span>
+                        <button class="st-codex-btn st-codex-btn-sm" id="st-codex-sel-clear" type="button">Clear</button>
+                        <select class="st-codex-select st-codex-bulk-category" id="st-codex-sel-category" aria-label="Move selected entries to category"></select>
+                        <button class="st-codex-btn st-codex-btn-sm" id="st-codex-sel-move" type="button">Move</button>
+                        <button class="st-codex-btn st-codex-btn-sm" id="st-codex-sel-enable" type="button">Enable</button>
+                        <button class="st-codex-btn st-codex-btn-sm" id="st-codex-sel-disable" type="button">Disable</button>
+                        <button class="st-codex-btn st-codex-btn-sm st-codex-btn-danger" id="st-codex-sel-delete" type="button">
+                            <i class="fa-solid fa-trash"></i> Delete selected
+                        </button>
+                    </div>
+                    <div class="st-codex-toolbar-right">
+                        <div class="st-codex-toolbar-compact">
+                            ${railToggle('st-codex-compact', 'Compact cards')}
+                        </div>
+                    </div>
                 </div>
-                <div class="st-codex-selbar" id="st-codex-selbar" hidden>
-                    <span class="st-codex-selcount" id="st-codex-selcount">0 selected</span>
-                    <button class="st-codex-btn st-codex-btn-sm" id="st-codex-sel-clear" type="button">Clear</button>
-                    <select class="st-codex-select st-codex-bulk-category" id="st-codex-sel-category" aria-label="Move selected entries to category"></select>
-                    <button class="st-codex-btn st-codex-btn-sm" id="st-codex-sel-move" type="button">Move</button>
-                    <button class="st-codex-btn st-codex-btn-sm" id="st-codex-sel-enable" type="button">Enable</button>
-                    <button class="st-codex-btn st-codex-btn-sm" id="st-codex-sel-disable" type="button">Disable</button>
-                    <div class="st-codex-foot-spacer"></div>
-                    <button class="st-codex-btn st-codex-btn-sm st-codex-btn-danger" id="st-codex-sel-delete" type="button">
-                        <i class="fa-solid fa-trash"></i> Delete selected
-                    </button>
-                </div>
-                <div class="st-codex-pillbar" id="st-codex-pillbar"></div>
                 <div class="st-codex-scroll" id="st-codex-scroll"></div>
             </section>
 
@@ -252,39 +264,45 @@ export function mount() {
                             <input id="st-codex-select-all" type="checkbox">
                             <span>Select all visible</span>
                         </label>
-                        <span class="st-codex-hint">Select cards, then use Move, Enable or Disable above the grid.</span>
                     </div>
-                    <div class="st-codex-rail-block">
-                        <div class="st-codex-sort-heading"><span class="st-codex-rail-title">Sort</span><span class="st-codex-hint">or drag &amp; drop</span></div>
-                        <button class="st-codex-btn st-codex-btn-sm st-codex-rail-btn" id="st-codex-sort-title" type="button">
-                            Title A→Z
+                    <div class="st-codex-rail-block st-codex-smart-card" id="st-codex-smart-rail">
+                        <div class="st-codex-smart-card-head">
+                            <span class="st-codex-rail-title">Smart Lorebook</span>
+                            <span class="st-codex-smart-pill" id="st-codex-smart-pill">Off</span>
+                        </div>
+                        ${railToggle('st-codex-smart-enable', 'Enable Smart Lorebook')}
+                        <div class="st-codex-field st-codex-smart-rail-field">
+                            <label class="st-codex-label" for="st-codex-smart-swipe">Swipe behavior</label>
+                            <select class="st-codex-select st-codex-smart-rail-select" id="st-codex-smart-swipe">
+                                <option value="reuse">Reuse cached selection</option>
+                                <option value="reevaluate">Re-evaluate on Swipe</option>
+                            </select>
+                        </div>
+                        <div class="st-codex-smart-rail-meta">
+                            <span id="st-codex-smart-rail-conn"></span>
+                            <span id="st-codex-smart-rail-last"></span>
+                        </div>
+                        <button class="st-codex-btn st-codex-btn-sm st-codex-rail-btn" id="st-codex-smart-configure" type="button">
+                            <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                            <span>Configure Smart Lorebook…</span>
                         </button>
-                        <button class="st-codex-btn st-codex-btn-sm st-codex-rail-btn" id="st-codex-sort-title-desc" type="button">Title Z→A</button>
-                        <button class="st-codex-btn st-codex-btn-sm st-codex-rail-btn" id="st-codex-sort-tokens" type="button">Tokens high→low</button>
-                    </div>
-                    <div class="st-codex-rail-block">
-                        <div class="st-codex-rail-title">Display</div>
-                        ${railToggle('st-codex-compact', 'Compact cards')}
-                    </div>
-                    <div class="st-codex-rail-block">
-                        <div class="st-codex-rail-title">Info</div>
-                        <p class="st-codex-rail-info" id="st-codex-info"></p>
                     </div>
                 </div>
             </aside>
         </div>
     `;
+    overlay.appendChild(shell);
     document.body.appendChild(overlay);
 
     els.overlay = overlay;
     els.worldSelect = overlay.querySelector('#st-codex-world-select');
-    els.pillbar = overlay.querySelector('#st-codex-pillbar');
+    els.toolbar = overlay.querySelector('#st-codex-toolbar');
+    els.bulkHint = overlay.querySelector('#st-codex-bulk-hint');
     els.scroll = overlay.querySelector('#st-codex-scroll');
     els.search = overlay.querySelector('#st-codex-search');
     els.selbar = overlay.querySelector('#st-codex-selbar');
     els.selcount = overlay.querySelector('#st-codex-selcount');
     els.stats = overlay.querySelector('#st-codex-stats');
-    els.info = overlay.querySelector('#st-codex-info');
     els.railLeft = overlay.querySelector('#st-codex-rail-left');
     els.railRight = overlay.querySelector('#st-codex-rail-right');
 
@@ -311,11 +329,17 @@ export function mount() {
     });
 
     els.scroll.addEventListener('click', onScrollClick);
+    els.scroll.addEventListener('keydown', event => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        if (!event.target.matches('[data-action="open-entry"], [data-action="toggle-section"]')) return;
+        event.preventDefault();
+        onScrollClick(event);
+    });
     cardPreviews = installCardPreviews(els.scroll, trigger => {
         const key = trigger.closest('.st-codex-card')?.dataset.entryKey;
-        const entries = state.data?.entries;
-        return entries && Object.hasOwn(entries, key) ? entries[key] : null;
-    });
+        return getEntryByKey(state.data, key);
+    }, overlay);
+    installBackdropDismissal(overlay);
 
     // A thumbnail URL that 404s should degrade quietly instead of showing a
     // broken-image glyph inside the card.
@@ -325,7 +349,6 @@ export function mount() {
         img.closest('.st-codex-thumb')?.classList.add('st-codex-thumb-broken');
         img.remove();
     }, true);
-    els.pillbar.addEventListener('click', onPillClick);
 
     overlay.querySelectorAll('.st-codex-rail-toggle').forEach(button => {
         button.addEventListener('click', () => toggleRail(button.dataset.rail));
@@ -364,9 +387,19 @@ export function mount() {
     overlay.querySelector('#st-codex-sel-disable').addEventListener('click', () => editSelected({ disabled: true }));
     overlay.querySelector('#st-codex-count-tokens').addEventListener('click', () => refreshTokenCounts(true));
 
-    overlay.querySelector('#st-codex-sort-title').addEventListener('click', () => sortEntries('title'));
-    overlay.querySelector('#st-codex-sort-title-desc').addEventListener('click', () => sortEntries('title-desc'));
-    overlay.querySelector('#st-codex-sort-tokens').addEventListener('click', () => sortEntries('tokens'));
+    overlay.querySelector('#st-codex-smart-enable').addEventListener('change', event => {
+        updateSmartSettings({ enabled: event.target.checked });
+    });
+    overlay.querySelector('#st-codex-smart-swipe').addEventListener('change', event => {
+        updateSmartSettings({ swipeBehavior: event.target.value });
+    });
+    overlay.querySelector('#st-codex-smart-configure').addEventListener('click', () => {
+        openSmartLorebookModal();
+    });
+    if (!smartUnsubscribe) {
+        smartUnsubscribe = subscribeSmartState(() => renderSmartRail());
+    }
+    renderSmartRail();
 
     overlay.querySelector('#st-codex-compact').addEventListener('change', event => {
         state.compact = event.target.checked;
@@ -391,6 +424,35 @@ export function mount() {
 
     applyDisplayPrefs();
     renderStatusFilter();
+}
+
+function installBackdropDismissal(overlay) {
+    let gesture = null;
+    const canDismiss = target => target === overlay && isOpen() && !isDragDropActive()
+        && !document.querySelector('.st-codex-modal-backdrop');
+
+    document.addEventListener('pointerdown', event => {
+        gesture = event.isPrimary && event.button === 0 && canDismiss(event.target)
+            ? { id: event.pointerId, previewPinned: cardPreviews.isPinned(), releasedOnBackdrop: false }
+            : null;
+    }, true);
+    overlay.addEventListener('pointerup', event => {
+        if (gesture?.id !== event.pointerId) return;
+        // Touch can retain implicit pointer capture even after moving into the window.
+        gesture.releasedOnBackdrop = canDismiss(event.target)
+            && document.elementFromPoint(event.clientX, event.clientY) === overlay;
+    }, true);
+    overlay.addEventListener('pointercancel', event => {
+        if (gesture?.id === event.pointerId) gesture = null;
+    }, true);
+    overlay.addEventListener('dragstart', () => { gesture = null; }, true);
+    overlay.addEventListener('click', event => {
+        const completed = gesture;
+        gesture = null;
+        if (!completed?.releasedOnBackdrop || event.detail === 0 || !canDismiss(event.target)) return;
+        if (cardPreviews.dismissPinned() || completed.previewPinned) return;
+        close();
+    });
 }
 
 function applyDisplayPrefs() {
@@ -435,18 +497,50 @@ function onKeydown(event) {
 }
 
 export async function open(preferredWorld) {
+    await openDashboard(preferredWorld);
+}
+
+async function openDashboard(preferredWorld, knownWorlds) {
     if (document.querySelector('.st-codex-modal-backdrop')) return;
     mount();
     const reopening = !isOpen();
     const previousBook = state.data;
     els.overlay.classList.remove('st-codex-hidden');
     document.body.classList.add('st-codex-body-lock');
-    try { await refreshWorldList(preferredWorld || (await getActiveWorldName()) || state.worldName); }
+    let loaded;
+    try { loaded = await refreshWorldList(preferredWorld || (await getActiveWorldName()) || state.worldName, knownWorlds); }
     catch (error) { toast(error.message || 'Could not load the lorebook list.', true); }
     if (isOpen()) {
         if (reopening && previousBook && previousBook === state.data) renderBody();
         els.search.focus();
     }
+    return loaded;
+}
+
+export async function openWorldEntry({ world, storageKey, uid, openEditor }) {
+    const generation = openBookGeneration;
+    const wasOpen = isOpen();
+    const worlds = await listWorlds();
+    if (!worlds.includes(world)) {
+        console.warn('[VisualLorebook] Requested lorebook is unavailable:', world);
+        return;
+    }
+    if (generation !== openBookGeneration || wasOpen !== isOpen() || app.busy) return;
+
+    const modals = document.querySelectorAll('.st-codex-modal-backdrop');
+    if (modals.length) {
+        // Let existing confirmations and other dialogs finish on their own.
+        if (!wasOpen || modals.length > 1 || !modals[0].__hasUnsavedChanges) return;
+        await modals[0].__close();
+        if (!isOpen() || document.querySelector('.st-codex-modal-backdrop')) return;
+    }
+
+    const loaded = await openDashboard(world, worlds);
+    if (!loaded || !isOpen() || state.worldName !== world || app.busy || openEditor === false) return;
+    const entry = typeof storageKey === 'string'
+        ? getEntryByKey(state.data, storageKey)
+        : findEntry(state.data, uid);
+    if (entry) app.openEditor(entry);
 }
 
 export async function close() {
@@ -457,7 +551,7 @@ export async function close() {
         if (document.querySelector('.st-codex-modal-backdrop')) return;
     }
     if (app.busy) { toast('Wait for the current operation to finish before closing.', true); return; }
-    if (!await saveBeforeLeaving()) return;
+    if (!await saveBeforeLeaving() || document.querySelector('.st-codex-modal-backdrop')) return;
     ++openBookGeneration;
     pendingReload = false;
     cardPreviews?.close();
@@ -482,12 +576,12 @@ export function toggle() {
 
 /* -------------------------------------------------------------- world loading */
 
-async function refreshWorldList(preferred) {
+async function refreshWorldList(preferred, knownWorlds) {
     if (app.busy) return;
     if (!await saveBeforeLeaving()) return;
     const generation = ++openBookGeneration;
     const revision = saveRevision;
-    const worlds = await listWorlds();
+    const worlds = knownWorlds ?? await listWorlds();
     if (generation !== openBookGeneration || revision !== saveRevision || !isOpen()
         || state.dirty || pendingSaves || document.querySelector('.st-codex-modal-backdrop')) return;
     const options = worlds.length
@@ -501,8 +595,8 @@ async function refreshWorldList(preferred) {
         state.worldName = '';
         state.data = null;
         state.categories = [];
-        renderPills([]);
         renderStats([]);
+        renderSelectionUi();
         els.scroll.innerHTML = `
             <div class="st-codex-empty">
                 <p>No lorebooks found in this SillyTavern installation.</p>
@@ -515,17 +609,14 @@ async function refreshWorldList(preferred) {
     }
 
     els.worldSelect.value = target;
-    if (!state.data || target !== state.worldName) {
-        await openBook(target);
-    } else {
-        // Reopening must re-read the book: it may have been edited in
-        // SillyTavern's own panel while the Codex was hidden.
-        await reloadCurrentBook();
-    }
+    if (!state.data || target !== state.worldName) return openBook(target);
+    // Reopening must re-read the book: it may have been edited in
+    // SillyTavern's own panel while the Codex was hidden.
+    return reloadCurrentBook();
 }
 
 async function openBook(name) {
-    if (pendingSaves || bulkSaving || sorting || document.querySelector('.st-codex-modal-backdrop')) {
+    if (pendingSaves || bulkSaving || document.querySelector('.st-codex-modal-backdrop')) {
         els.worldSelect.value = state.worldName;
         return;
     }
@@ -559,13 +650,13 @@ async function openBook(name) {
         state.data = data;
         pendingReload = false;
         state.categories = getCategories(data);
-        state.activeCategory = 'all';
         state.search = '';
         state.selected.clear();
         if (els.search) els.search.value = '';
         state.dirty = false;
         state.lastSaveAt = 0;
         if (hadNativeChangesOnLoad(data)) showNativeChangesNotice();
+        return true;
     } catch (error) {
         if (generation !== openBookGeneration) return;
         els.worldSelect.value = state.worldName;
@@ -607,15 +698,15 @@ async function reloadCurrentBook() {
     const unchanged = isSameBookVersion(state.data, data);
     if (unchanged && !isBookStale(state.data)) {
         if (hadNativeChangesOnLoad(data)) showNativeChangesNotice();
-        return;
+        return true;
     }
     state.data = data;
     state.categories = getCategories(data);
     if (!unchanged) state.selected.clear();
-    if (!state.categories.some(cat => cat.id === state.activeCategory)) state.activeCategory = 'all';
     state.dirty = false;
     render();
     if (hadNativeChangesOnLoad(data)) showNativeChangesNotice();
+    return true;
 }
 
 function showNativeChangesNotice() {
@@ -625,10 +716,31 @@ function showNativeChangesNotice() {
 async function promptNewBook() {
     if (app.busy || document.querySelector('.st-codex-modal-backdrop')) return;
     if (!await saveBeforeLeaving()) return;
-    const name = window.prompt('Name for the new lorebook:');
-    if (!name || !name.trim()) return;
+    const name = await new Promise(resolve => {
+        const modal = createModal({
+            title: 'New lorebook', small: true, onClose: () => resolve(''),
+            body: `<form id="st-codex-new-book-form">
+                    <div class="st-codex-modal-body"><label for="st-codex-new-book-name">Name</label>
+                        <input class="st-codex-input" id="st-codex-new-book-name" required></div>
+                    <div class="st-codex-modal-foot"><div class="st-codex-foot-spacer"></div>
+                        <button class="st-codex-btn" type="button" data-action="cancel-new-book">Cancel</button>
+                        <button class="st-codex-btn st-codex-btn-primary" type="submit">Create lorebook</button></div>
+                </form>`,
+        });
+        const field = modal.querySelector('#st-codex-new-book-name');
+        modal.querySelector('[data-action="cancel-new-book"]').addEventListener('click', () => modal.__close());
+        modal.querySelector('form').addEventListener('submit', event => {
+            event.preventDefault();
+            const value = field.value.trim();
+            if (!value) { field.focus(); return; }
+            resolve(value);
+            modal.__forceClose();
+        });
+        field.focus();
+    });
+    if (!name) return;
     try {
-        const created = await createBook(name.trim());
+        const created = await createBook(name);
         await refreshWorldList(created);
         els.worldSelect.value = created;
         toast(`Created lorebook "${created}".`);
@@ -653,11 +765,10 @@ function renderBody() {
         tokenPromise = null;
     }
     const ordered = sortedEntries(state.data);
-    renderPills(ordered);
     renderSections(ordered);
     renderStats(ordered);
     renderSelectionUi();
-    renderInfo(ordered.length);
+    renderSmartRail();
     scheduleTokenCounts(ordered);
 }
 
@@ -666,44 +777,6 @@ export function render() {
     if (state.dirty && !pendingSaves && !saveTimer) state.dirty = hasBookChanges(state.data);
     state.categories = getCategories(state.data);
     renderBody();
-}
-
-function countsByCategory(ordered = sortedEntries(state.data)) {
-    const counts = new Map();
-    const categoryIds = new Set(state.categories.map(cat => cat.id));
-    for (const { entry } of ordered) {
-        const visual = getEntryVisual(entry);
-        const id = categoryIds.has(visual.categoryId) ? visual.categoryId : 'uncategorized';
-        counts.set(id, (counts.get(id) || 0) + 1);
-    }
-    return counts;
-}
-
-function renderPills(ordered = []) {
-    if (!els.pillbar) return;
-    const counts = state.data ? countsByCategory(ordered) : new Map();
-    const total = [...counts.values()].reduce((sum, value) => sum + value, 0);
-
-    const pills = [
-        `<button class="st-codex-pill ${state.activeCategory === 'all' ? 'st-codex-pill-active' : ''}"
-                 data-cat="all" style="--pill-color:#8b8b96">
-            <span>All</span><span class="st-codex-pill-count">${total}</span>
-         </button>`,
-    ];
-
-    for (const cat of state.categories) {
-        const count = counts.get(cat.id) || 0;
-        const active = state.activeCategory === cat.id;
-        pills.push(`
-            <button class="st-codex-pill ${active ? 'st-codex-pill-active' : ''}"
-                    data-cat="${escapeHtml(cat.id)}" style="--pill-color:${escapeHtml(sanitizeColor(cat.color))}">
-                <span class="st-codex-pill-dot"></span>
-                <span>${escapeHtml(cat.name)}</span>
-                <span class="st-codex-pill-count">${count}</span>
-            </button>`);
-    }
-
-    els.pillbar.innerHTML = pills.join('');
 }
 
 function renderStats(ordered = []) {
@@ -720,7 +793,7 @@ function renderStats(ordered = []) {
         <div><dt>Constant</dt><dd>${constant}</dd></div>
         <div><dt>Categories</dt><dd>${state.categories.length}</dd></div>
         <div><dt>Trigger keys</dt><dd>${keys}</dd></div>
-        ${tokenCountsVisible ? `<div title="Stored content across the whole book, including disabled entries"><dt>Content tokens</dt><dd>${formatTokens(entries)}</dd></div>` : ''}`;
+        ${tokenCountsVisible ? `<div title="Stored content across the whole book, including disabled entries"><dt>Content tokens</dt><dd>${formatTokens(ordered)}</dd></div>` : ''}`;
     const button = els.overlay.querySelector('#st-codex-count-tokens');
     button.disabled = tokenCounting;
     button.textContent = tokenCounting ? 'Counting tokens…' : tokenCountsVisible ? 'Refresh token counts' : 'Count tokens';
@@ -728,8 +801,8 @@ function renderStats(ordered = []) {
 
 function formatTokens(entries) {
     let total = 0;
-    for (const entry of entries) {
-        const result = tokenCounts.get(entryUid(entry));
+    for (const { key, entry } of entries) {
+        const result = tokenCounts.get(key);
         if (!result || result.content !== entryContent(entry)) return '—';
         total += result.count;
     }
@@ -738,11 +811,11 @@ function formatTokens(entries) {
 
 function groupTokenEntries(ordered, categoryIds) {
     const groups = new Map();
-    for (const { entry } of ordered) {
-        const categoryId = getEntryVisual(entry).categoryId;
+    for (const item of ordered) {
+        const categoryId = getEntryVisual(item.entry).categoryId;
         const id = categoryIds.has(categoryId) ? categoryId : 'uncategorized';
         if (!groups.has(id)) groups.set(id, []);
-        groups.get(id).push(entry);
+        groups.get(id).push(item);
     }
     return groups;
 }
@@ -757,17 +830,17 @@ function renderTokenCounts(ordered = sortedEntries(state.data)) {
     // Keep card controls and any open preview mounted while the tokenizer runs.
     for (const card of els.scroll.querySelectorAll('.st-codex-card')) {
         const count = card.querySelector('.st-codex-token-count');
-        const entry = state.data.entries[card.dataset.entryKey];
-        if (count && entry) count.textContent = `${formatTokens([entry])} tokens`;
+        const key = card.dataset.entryKey;
+        const entry = getEntryByKey(state.data, key);
+        if (count && entry) count.textContent = `${formatTokens([{ key, entry }])} tokens`;
     }
 }
 
 function scheduleTokenCounts(ordered) {
     if (tokenCounting || !isOpen()) return;
-    const pending = ordered.some(({entry}) => {
-        const uid = entryUid(entry);
+    const pending = ordered.some(({key, entry}) => {
         const content = entryContent(entry);
-        return uid && tokenCounts.get(uid)?.content !== content && tokenAttempts.get(uid) !== content;
+        return tokenCounts.get(key)?.content !== content && tokenAttempts.get(key) !== content;
     });
     clearTimeout(tokenTimer);
     if (pending) tokenTimer = setTimeout(() => refreshTokenCounts(false), 120);
@@ -792,22 +865,22 @@ async function countTokens(force) {
     }
     const ordered = sortedEntries(data);
     renderTokenCounts(ordered);
-    const entries = ordered.map(({entry}) => ({ uid: entryUid(entry), content: entryContent(entry) }))
-        .filter(entry => entry.uid && (force || (tokenCounts.get(entry.uid)?.content !== entry.content && tokenAttempts.get(entry.uid) !== entry.content)));
+    const entries = ordered.map(({key, entry}) => ({ key, content: entryContent(entry) }))
+        .filter(entry => force || (tokenCounts.get(entry.key)?.content !== entry.content && tokenAttempts.get(entry.key) !== entry.content));
     let failures = 0;
     // Limit native tokenizer requests for large books, including remote tokenizers.
     for (let offset = 0; offset < entries.length; offset += 4) {
         const batch = entries.slice(offset, offset + 4);
-        batch.forEach(entry => tokenAttempts.set(entry.uid, entry.content));
+        batch.forEach(entry => tokenAttempts.set(entry.key, entry.content));
         const results = await Promise.allSettled(batch.map(entry => countContentTokens(entry.content)));
         if (state.data !== data || run !== tokenRun) return false;
         results.forEach((result, index) => {
-            if (result.status === 'fulfilled') tokenCounts.set(batch[index].uid, {content: batch[index].content, count: result.value});
+            if (result.status === 'fulfilled') tokenCounts.set(batch[index].key, {content: batch[index].content, count: result.value});
             else failures++;
         });
         // Stop a large book from hammering an unavailable remote tokenizer.
         if (results.every(result => result.status === 'rejected')) {
-            entries.slice(offset + batch.length).forEach(entry => tokenAttempts.set(entry.uid, entry.content));
+            entries.slice(offset + batch.length).forEach(entry => tokenAttempts.set(entry.key, entry.content));
             failures += entries.length - offset - batch.length;
             break;
         }
@@ -821,23 +894,52 @@ async function countTokens(force) {
     return failures === 0;
 }
 
-function renderInfo(total = lastRenderedCount) {
-    if (!els.info || !state.data) return;
-    const visible = lastRenderedCount;
-    const stamp = state.lastSaveAt ? new Date(state.lastSaveAt).toLocaleTimeString() : '—';
-    els.info.innerHTML = `
-        <span>${visible} of ${total} entries shown</span>
-        <span>Last save: ${escapeHtml(stamp)}</span>
-        <span>${pendingSaves ? 'Saving changes…' : state.dirty ? 'Unsaved changes. Keep Codex open and retry saving.' : 'Changes are written to the lorebook automatically.'}</span>`;
+function renderSmartRail() {
+    if (!els.overlay) return;
+    const toggle = els.overlay.querySelector('#st-codex-smart-enable');
+    const swipe = els.overlay.querySelector('#st-codex-smart-swipe');
+    const pill = els.overlay.querySelector('#st-codex-smart-pill');
+    const connEl = els.overlay.querySelector('#st-codex-smart-rail-conn');
+    const lastEl = els.overlay.querySelector('#st-codex-smart-rail-last');
+    if (!toggle || !swipe || !pill || !connEl || !lastEl) return;
+
+    const settings = getSmartSettings();
+    const runtime = getSmartRuntimeState();
+    const conn = describeSmartConnection(settings);
+
+    toggle.checked = settings.enabled;
+    swipe.value = settings.swipeBehavior;
+    pill.textContent = runtime.isRouting ? 'Routing…' : (settings.enabled ? 'On' : 'Off');
+    pill.classList.toggle('is-on', settings.enabled && !runtime.isRouting);
+    pill.classList.toggle('is-routing', runtime.isRouting);
+    pill.classList.toggle('is-error', settings.enabled && runtime.lastStatus === 'error');
+
+    connEl.textContent = conn.label;
+    if (runtime.lastStatus === 'error' && runtime.lastError) {
+        lastEl.textContent = `Last error: ${runtime.lastError}`;
+        lastEl.classList.add('is-error');
+    } else if (runtime.lastTimestamp) {
+        const count = runtime.lastActivatedIds.length;
+        const ms = runtime.lastDurationMs !== null ? ` · ${runtime.lastDurationMs} ms` : '';
+        lastEl.textContent = `Last run: ${runtime.lastSelectedIds.length} selected · ${count} accepted by World Info${ms}`;
+        lastEl.classList.remove('is-error');
+    } else {
+        lastEl.textContent = 'Last run: Not run yet';
+        lastEl.classList.remove('is-error');
+    }
 }
 
 function matchesSearch(entry) {
     if (!state.search) return true;
+    const visual = getEntryVisual(entry);
     const haystack = [
         entry.comment || '',
         entryContent(entry),
+        visual.description || '',
         ...(Array.isArray(entry.key) ? entry.key : []),
         ...(Array.isArray(entry.keysecondary) ? entry.keysecondary : []),
+        ...(Array.isArray(visual.stashedKey) ? visual.stashedKey : []),
+        ...(Array.isArray(visual.stashedKeySecondary) ? visual.stashedKeySecondary : []),
     ].filter(value => typeof value === 'string')
         .join(' ')
         .toLowerCase();
@@ -853,12 +955,16 @@ function passesStatus(entry) {
 function renderSections(ordered = []) {
     cardPreviews?.close();
     if (!state.data) return;
-    lastRenderedCount = 0;
 
     const entries = ordered.filter(({ entry }) => passesStatus(entry) && matchesSearch(entry));
     const categoryIds = new Set(state.categories.map(cat => cat.id));
     const grouped = new Map();
     const tokenGroups = tokenCountsVisible ? groupTokenEntries(ordered, categoryIds) : new Map();
+    const uidCounts = new Map();
+    for (const { entry } of ordered) {
+        const uid = entryUid(entry);
+        uidCounts.set(uid, (uidCounts.get(uid) || 0) + 1);
+    }
     for (const item of entries) {
         const visual = getEntryVisual(item.entry);
         const id = categoryIds.has(visual.categoryId) ? visual.categoryId : 'uncategorized';
@@ -866,11 +972,7 @@ function renderSections(ordered = []) {
         grouped.get(id).push(item);
     }
 
-    const visibleCategories = state.activeCategory === 'all'
-        ? state.categories
-        : state.categories.filter(cat => cat.id === state.activeCategory);
-
-    const sections = visibleCategories.map(cat => {
+    const sections = state.categories.map(cat => {
         const items = grouped.get(cat.id) || [];
         if (items.length === 0 && (state.search || state.statusFilter !== 'all')) return '';
         if (items.length === 0 && !state.showEmptyCategories) return '';
@@ -887,8 +989,8 @@ function renderSections(ordered = []) {
         </div>`;
         return;
     }
-    els.scroll.innerHTML = `<div class="st-codex-sections">${html}</div>`;
-    lastRenderedCount = els.scroll.querySelectorAll('.st-codex-card').length;
+    const hasDuplicateUids = [...uidCounts].some(([uid, count]) => uid && count > 1);
+    els.scroll.innerHTML = `<div class="st-codex-sections">${hasDuplicateUids ? '<p class="st-codex-uid-warning" role="status">This book has duplicate entry UIDs. Codex edits each card individually. Repair duplicate UIDs before relying on native activation or links.</p>' : ''}${html}</div>`;
 }
 
 function renderSection(cat, items, categoryEntries = []) {
@@ -898,45 +1000,38 @@ function renderSection(cat, items, categoryEntries = []) {
     return `
         <section class="st-codex-section ${collapsed ? 'st-codex-collapsed' : ''}"
                  data-cat="${escapeHtml(cat.id)}" style="--section-color:${escapeHtml(sanitizeColor(cat.color))}">
-            <div class="st-codex-section-head" data-action="toggle-section" data-cat="${escapeHtml(cat.id)}" draggable="true">
+            <div class="st-codex-section-head" data-action="toggle-section" data-cat="${escapeHtml(cat.id)}" draggable="true"
+                 tabindex="0" role="group" aria-label="${escapeHtml(`${collapsed ? 'Expand' : 'Collapse'} ${cat.name}`)}">
                 <span class="st-codex-chevron"><i class="fa-solid fa-chevron-down"></i></span>
                 <span class="st-codex-section-title">${escapeHtml(cat.name)}</span>
-                <span class="st-codex-section-count">(${items.length})</span>
-                ${tokenCountsVisible ? `<span class="st-codex-token-count" title="Content tokens for the entire category, including hidden and disabled entries">${formatTokens(categoryEntries)} tokens</span>` : ''}
                 <button class="st-codex-section-edit" data-action="edit-category" data-cat="${escapeHtml(cat.id)}"
-                        title="Edit this category" draggable="false">
+                        title="Edit this category" aria-label="Edit ${escapeHtml(cat.name)}" draggable="false">
                     <i class="fa-solid fa-pen"></i>
                 </button>
+                <span class="st-codex-section-meta">
+                    <span class="st-codex-section-count">${items.length} ${items.length === 1 ? 'entry' : 'entries'}</span>${tokenCountsVisible ? ` <span class="st-codex-meta-sep" aria-hidden="true">·</span> <span class="st-codex-token-count" title="Content tokens for the entire category, including hidden and disabled entries">${formatTokens(categoryEntries)} tokens</span>` : ''}
+                </span>
                 <button class="st-codex-section-add" data-action="add-entry" data-cat="${escapeHtml(cat.id)}">
                     <i class="fa-solid fa-plus"></i><span>Add</span>
                 </button>
             </div>
-            <div class="st-codex-grid" data-cat="${escapeHtml(cat.id)}">
-                ${cards}
-                <div class="st-codex-card-add" data-action="add-entry" data-cat="${escapeHtml(cat.id)}"
-                     style="--cat-color:${escapeHtml(sanitizeColor(cat.color))}">
-                    <i class="fa-solid fa-plus"></i><span>Add ${escapeHtml(cat.name)}</span>
-                </div>
-            </div>
+            <div class="st-codex-grid${items.length ? '' : ' st-codex-grid-empty'}" data-cat="${escapeHtml(cat.id)}">${cards}</div>
         </section>`;
 }
 
-function statusOf(entry) {
-    if (entry.disable) return { key: 'disabled', label: 'Disabled' };
+function strategyBadgeOf(entry) {
     if (entry.constant) return { key: 'constant', label: 'Constant' };
     if (entry.vectorized) return { key: 'vectorized', label: 'Vectorized' };
-    return { key: 'keyword', label: 'Keyword' };
+    return null;
 }
 
 function renderCard(entry, cat, entryKey) {
     const visual = getEntryVisual(entry);
     const title = entryTitle(entry);
-    const subtitle = entrySubtitle(entry);
     const preview = truncate(entryContent(entry) || 'No content yet.', 220);
-    const importanceClass = `st-codex-imp-${String(subtitle).toLowerCase().replace(/[^a-z]/g, '')}`;
-    const status = statusOf(entry);
+    const strategy = strategyBadgeOf(entry);
     const uid = entryUid(entry);
-    const selected = state.selected.has(uid);
+    const selected = state.selected.has(entryKey);
 
     const primary = Array.isArray(entry.key) ? entry.key : [];
     const secondary = Array.isArray(entry.keysecondary) ? entry.keysecondary : [];
@@ -951,43 +1046,53 @@ function renderCard(entry, cat, entryKey) {
         ? `<span class="st-codex-pick" aria-hidden="true"><i class="fa-solid fa-check"></i></span>`
         : '';
 
-    const keys = keyCount
-        ? `<button class="st-codex-keys st-codex-preview-trigger" type="button" draggable="false" data-preview="keywords"
-               aria-haspopup="dialog" aria-expanded="false" aria-pressed="false" aria-controls="st-codex-card-preview">
-               <i class="fa-solid fa-key" aria-hidden="true"></i>${keyCount} key${keyCount > 1 ? 's' : ''}
-           </button>`
-        : `<span class="st-codex-keys st-codex-keys-empty"><i class="fa-solid fa-key" aria-hidden="true"></i>no keys</span>`;
+    const strategyChip = strategy
+        ? `<span class="st-codex-status st-codex-status-${strategy.key}"><i></i>${strategy.label}</span>`
+        : '';
+
+    const isDescriptionMode = visual.triggerMode === 'description';
+    const hasDescription = Boolean(visual.description && visual.description.trim());
+    const keys = isDescriptionMode
+        ? (hasDescription
+            ? `<span class="st-codex-desc-chip" title="Smart Lorebook AI Description mode"><i class="fa-solid fa-wand-magic-sparkles" aria-hidden="true"></i>AI Description</span>`
+            : `<span class="st-codex-desc-chip is-empty" title="Description mode is selected, but the description is empty"><i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i>Empty description</span>`)
+        : (keyCount
+            ? `<button class="st-codex-keys st-codex-preview-trigger" type="button" draggable="false" data-preview="keywords"
+                   aria-haspopup="dialog" aria-expanded="false" aria-pressed="false" aria-controls="st-codex-card-preview">
+                   <i class="fa-solid fa-key" aria-hidden="true"></i>${keyCount} key${keyCount > 1 ? 's' : ''}
+               </button>`
+            : `<span class="st-codex-keys st-codex-keys-empty"><i class="fa-solid fa-key" aria-hidden="true"></i>no keys</span>`);
 
     return `
         <article class="st-codex-card ${entry.disable ? 'st-codex-disabled' : ''} ${selected ? 'st-codex-selected' : ''} ${state.selectionMode ? 'st-codex-picking' : ''}"
                  data-action="open-entry" data-uid="${escapeHtml(uid)}" data-entry-key="${escapeHtml(entryKey)}" draggable="true"
+                 tabindex="0" role="group" aria-label="${escapeHtml(cardActionLabel(title, selected))}"
                  style="--cat-color:${escapeHtml(sanitizeColor(cat.color))}">
+            <span class="st-codex-cat-bar" aria-hidden="true"></span>
             ${picker}
             ${thumb}
             <div class="st-codex-card-body">
                 <div class="st-codex-card-top">
-                    <span class="st-codex-badge">${escapeHtml(cat.name)}</span>
-                    <span class="st-codex-status st-codex-status-${status.key}">
-                        <i></i>${status.label}
-                    </span>
+                    <div class="st-codex-card-title" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
+                    ${strategyChip}
                     <button class="st-codex-switch ${entry.disable ? '' : 'is-on'}"
                             data-action="toggle-disable" data-uid="${escapeHtml(uid)}"
                             draggable="false"
                             title="${entry.disable ? 'Enable this entry' : 'Disable this entry'}"
                             aria-pressed="${entry.disable ? 'false' : 'true'}"><span></span></button>
                 </div>
-                <div class="st-codex-card-title" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
-                <div class="st-codex-card-subtitle ${importanceClass}">${escapeHtml(subtitle)}</div>
                 <div class="st-codex-card-preview">${escapeHtml(preview)}</div>
-                <div class="st-codex-card-foot">${keys}
-                    <button class="st-codex-preview-trigger st-codex-settings-preview" type="button" draggable="false"
-                        data-preview="settings" aria-label="Preview settings for ${escapeHtml(title)}"
-                        aria-haspopup="dialog" aria-expanded="false" aria-pressed="false" aria-controls="st-codex-card-preview">
-                        <i class="fa-solid fa-sliders" aria-hidden="true"></i>
-                    </button>
-                    ${tokenCountsVisible ? `<span class="st-codex-token-count" title="Stored content tokens; refresh counts after edits">${formatTokens([entry])} tokens</span>` : ''}
-                    <button class="st-codex-duplicate" data-action="duplicate-entry" data-uid="${escapeHtml(uid)}" draggable="false"
-                        type="button" title="Duplicate entry" aria-label="Duplicate ${escapeHtml(title)}"><i class="fa-solid fa-copy"></i></button>
+                <div class="st-codex-card-foot">
+                    <div class="st-codex-card-meta">${keys}${tokenCountsVisible ? ` <span class="st-codex-meta-sep" aria-hidden="true">·</span> <span class="st-codex-token-count" title="Stored content tokens; refresh counts after edits">${formatTokens([{ key: entryKey, entry }])} tokens</span>` : ''}</div>
+                    <div class="st-codex-card-actions">
+                        <button class="st-codex-preview-trigger st-codex-settings-preview" type="button" draggable="false"
+                            data-preview="settings" title="Preview settings" aria-label="Preview settings for ${escapeHtml(title)}"
+                            aria-haspopup="dialog" aria-expanded="false" aria-pressed="false" aria-controls="st-codex-card-preview">
+                            <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                        </button>
+                        <button class="st-codex-duplicate" data-action="duplicate-entry" data-uid="${escapeHtml(uid)}" draggable="false"
+                            type="button" title="Duplicate entry" aria-label="Duplicate ${escapeHtml(title)}"><i class="fa-solid fa-copy"></i></button>
+                    </div>
                 </div>
             </div>
         </article>`;
@@ -995,22 +1100,16 @@ function renderCard(entry, cat, entryKey) {
 
 /* ------------------------------------------------------------------- events */
 
-function onPillClick(event) {
-    const pill = event.target.closest('.st-codex-pill');
-    if (!pill) return;
-    state.activeCategory = pill.dataset.cat || 'all';
-    renderBody();
+function cardActionLabel(title, selected) {
+    return `${state.selectionMode ? (selected ? 'Deselect' : 'Select') : 'Edit'} ${title}`;
 }
 
-function toggleSelected(uid) {
-    const card = document.querySelector(`.st-codex-card[data-uid="${CSS.escape(uid)}"]`);
-    if (state.selected.has(uid)) {
-        state.selected.delete(uid);
-        card?.classList.remove('st-codex-selected');
-    } else {
-        state.selected.add(uid);
-        card?.classList.add('st-codex-selected');
-    }
+function toggleSelected(card, entry) {
+    const key = card.dataset.entryKey;
+    if (!state.selected.delete(key)) state.selected.add(key);
+    const selected = state.selected.has(key);
+    card.classList.toggle('st-codex-selected', selected);
+    card.setAttribute('aria-label', cardActionLabel(entryTitle(entry), selected));
     renderSelectionUi();
 }
 
@@ -1023,18 +1122,16 @@ function setSelectionMode(enabled) {
 
 function renderSelectionUi() {
     if (!els.selbar) return;
+    els.toolbar?.classList.toggle('is-bulk-active', state.selectionMode);
+    if (els.bulkHint) els.bulkHint.hidden = state.selectionMode;
     els.selbar.hidden = !state.selectionMode;
     const count = state.selected.size;
     const bulkButton = els.overlay.querySelector('#st-codex-bulk-edit');
     bulkButton.textContent = state.selectionMode ? 'Done selecting' : 'Bulk edit';
     bulkButton.setAttribute('aria-pressed', String(state.selectionMode));
-    bulkButton.disabled = bulkSaving || sorting;
+    bulkButton.disabled = bulkSaving;
     els.overlay.querySelector('#st-codex-selection-mode').checked = state.selectionMode;
-    els.overlay.querySelector('#st-codex-selection-mode').disabled = bulkSaving || sorting;
-    els.overlay.querySelector('#st-codex-bulk-hint').textContent = state.selectionMode
-        ? 'Click cards to select them, then choose an action below.'
-        : 'Move, enable or disable multiple entries.';
-    els.overlay.querySelectorAll('[id^="st-codex-sort-"]').forEach(button => { button.disabled = sorting || bulkSaving; });
+    els.overlay.querySelector('#st-codex-selection-mode').disabled = bulkSaving;
     els.selcount.textContent = `${count} selected`;
     const del = els.overlay.querySelector('#st-codex-sel-delete');
     if (del) {
@@ -1043,18 +1140,18 @@ function renderSelectionUi() {
     }
     const selectAll = els.overlay.querySelector('#st-codex-select-all');
     if (selectAll) {
-        const visible = visibleUids();
+        const visible = visibleEntryKeys();
         const selectedCount = visible.filter(uid => state.selected.has(uid)).length;
         selectAll.checked = visible.length > 0 && selectedCount === visible.length;
         selectAll.indeterminate = selectedCount > 0 && selectedCount < visible.length;
-        selectAll.disabled = bulkSaving || sorting || !visible.length;
+        selectAll.disabled = bulkSaving || !visible.length;
     }
     const categorySelect = els.overlay.querySelector('#st-codex-sel-category');
     const categoryId = categorySelect.value;
     categorySelect.innerHTML = state.categories.map(category => `<option value="${escapeHtml(category.id)}">${escapeHtml(category.name)}</option>`).join('');
     if (state.categories.some(category => category.id === categoryId)) categorySelect.value = categoryId;
     els.selbar.querySelectorAll('button, select').forEach(control => {
-        control.disabled = bulkSaving || sorting || !count;
+        control.disabled = bulkSaving || !count;
     });
     els.selbar.setAttribute('aria-busy', String(bulkSaving));
 }
@@ -1063,21 +1160,12 @@ async function editSelected({ categoryId, disabled }) {
     if (app.busy || !state.data || !state.selected.size) return;
     if (categoryId !== undefined && !state.categories.some(category => category.id === categoryId)) return;
     const ordered = sortedEntries(state.data);
-    const uidCounts = new Map();
-    for (const {entry} of ordered) {
-        const uid = entryUid(entry);
-        uidCounts.set(uid, (uidCounts.get(uid) || 0) + 1);
-    }
-    if ([...state.selected].some(uid => !uid || uidCounts.get(uid) !== 1)) {
-        toast('Selection contains missing or ambiguous entry identifiers. Reload before editing.', true);
-        return;
-    }
     const data = state.data;
     const changes = [];
     let sortOrder = categoryId === undefined ? 0 : nextSortOrder(data, categoryId);
     try {
         for (const {key, entry} of ordered) {
-            if (!state.selected.has(entryUid(entry))) continue;
+            if (!state.selected.has(key)) continue;
             if (categoryId !== undefined && getEntryVisual(entry).categoryId === categoryId) continue;
             if (disabled !== undefined && Boolean(entry.disable) === disabled) continue;
             const updated = structuredClone(entry);
@@ -1108,19 +1196,19 @@ async function editSelected({ categoryId, disabled }) {
     }
 }
 
-function visibleUids() {
-    return [...document.querySelectorAll('.st-codex-card')]
+function visibleEntryKeys() {
+    return [...(els.scroll ? els.scroll.querySelectorAll('.st-codex-card') : [])]
         .filter(card => card.offsetParent !== null)
-        .map(card => card.dataset.uid);
+        .map(card => card.dataset.entryKey);
 }
 
 function selectAllVisible(checked) {
     if (checked && !state.selectionMode) {
         setSelectionMode(true);
     }
-    for (const uid of visibleUids()) {
-        if (checked) state.selected.add(uid);
-        else state.selected.delete(uid);
+    for (const key of visibleEntryKeys()) {
+        if (checked) state.selected.add(key);
+        else state.selected.delete(key);
     }
     renderBody();
 }
@@ -1129,21 +1217,21 @@ async function deleteSelected() {
     if (app.busy) return;
     const data = state.data;
     const world = state.worldName;
-    const uids = [...state.selected];
-    if (!uids.length) return;
+    const keys = [...state.selected];
+    if (!keys.length) return;
 
-    const titles = uids
-        .map(uid => findEntry(state.data, uid))
+    const titles = keys
+        .map(key => getEntryByKey(data, key))
         .filter(Boolean)
         .map(entry => entryTitle(entry));
     const list = titles.slice(0, 8).map(title => `<li>${escapeHtml(truncate(title, 60))}</li>`).join('');
     const more = titles.length > 8 ? `<li>…and ${titles.length - 8} more</li>` : '';
 
     const ok = await confirmDialog({
-        title: `Delete ${uids.length} entr${uids.length === 1 ? 'y' : 'ies'}?`,
+        title: `Delete ${keys.length} entr${keys.length === 1 ? 'y' : 'ies'}?`,
         message: `<ul class="st-codex-confirm-list">${list}${more}</ul>
                   <p class="st-codex-hint">This removes them from the lorebook file. It cannot be undone.</p>`,
-        confirmLabel: `Delete ${uids.length}`,
+        confirmLabel: `Delete ${keys.length}`,
         danger: true,
     });
     if (!ok || state.data !== data || state.worldName !== world || app.busy) return;
@@ -1151,7 +1239,7 @@ async function deleteSelected() {
     bulkSaving = true;
     renderSelectionUi();
     try {
-        await deleteEntries(world, data, uids);
+        await deleteEntriesByKey(world, data, keys);
     } catch (error) {
         console.error('[VisualLorebook] Delete failed', error);
         toast(error.message || 'Could not delete those entries.', true);
@@ -1163,62 +1251,24 @@ async function deleteSelected() {
     state.selected.clear();
     state.lastSaveAt = Date.now();
     render();
-    toast(`${uids.length} entr${uids.length === 1 ? 'y' : 'ies'} deleted.`);
-}
-
-async function sortEntries(mode) {
-    if (!state.data || app.busy) return;
-    const data = state.data;
-    sorting = true;
-    renderSelectionUi();
-    const changes = [];
-    let saved = false;
-    try {
-        if (mode === 'tokens') await refreshTokenCounts(false);
-        if (state.data !== data) return;
-        const ordered = sortedEntries(data);
-        if (mode === 'tokens' && ordered.some(({entry}) => tokenCounts.get(entryUid(entry))?.content !== entryContent(entry))) {
-            toast('Token counts are unavailable. Refresh counts before sorting by tokens.', true);
-            return;
-        }
-        const groups = new Map(state.categories.map(cat => [cat.id, []]));
-        for (const item of ordered) {
-            const categoryId = getEntryVisual(item.entry).categoryId;
-            (groups.get(categoryId) || groups.get('uncategorized')).push({...item, title: entryTitle(item.entry)});
-        }
-        for (const items of groups.values()) {
-            items.sort((a, b) => {
-                const titleOrder = a.title.localeCompare(b.title, undefined, {sensitivity: 'base'});
-                if (mode === 'tokens') return tokenCounts.get(entryUid(b.entry)).count - tokenCounts.get(entryUid(a.entry)).count || titleOrder;
-                return mode === 'title-desc' ? -titleOrder : titleOrder;
-            });
-            items.forEach(({key, entry}, index) => {
-                const updated = structuredClone(entry);
-                setEntryVisual(updated, {sortOrder: index});
-                changes.push({key, previous: entry, updated});
-                data.entries[key] = updated;
-            });
-        }
-        saved = await flushSave();
-        if (saved) toast(mode === 'tokens' ? 'Entries sorted by token count within each category.' : 'Entries sorted by title within each category.');
-    } catch (error) {
-        toast(error.message || 'Could not save the sort order.', true);
-    } finally {
-        if (!saved) for (const {key, previous, updated} of changes) {
-            if (data.entries[key] === updated) data.entries[key] = previous;
-        }
-        sorting = false;
-        render();
-    }
+    toast(`${keys.length} entr${keys.length === 1 ? 'y' : 'ies'} deleted.`);
 }
 
 function onScrollClick(event) {
     if (event.target.closest('.st-codex-preview-trigger')) return;
-    if (app.busy || document.querySelector('.st-codex-modal-backdrop')) return;
+    if (bulkSaving || state.loading || document.querySelector('.st-codex-modal-backdrop')) return;
+    const sw = event.target.closest('[data-action="toggle-disable"]');
+    if (sw) {
+        event.stopPropagation();
+        event.preventDefault();
+        toggleCardDisabled(sw);
+        return;
+    }
+    if (app.busy) return;
     const duplicate = event.target.closest('[data-action="duplicate-entry"]');
     if (duplicate) {
         event.stopPropagation();
-        const entry = findEntry(state.data, duplicate.dataset.uid);
+        const entry = getEntryByKey(state.data, duplicate.closest('.st-codex-card')?.dataset.entryKey);
         if (entry) openEntryEditor(app, null, undefined, { duplicateOf: entry });
         return;
     }
@@ -1247,73 +1297,56 @@ function onScrollClick(event) {
         cat.collapsed = !cat.collapsed;
         const section = toggle.closest('.st-codex-section');
         section?.classList.toggle('st-codex-collapsed', cat.collapsed);
+        toggle.setAttribute('aria-label', `${cat.collapsed ? 'Expand' : 'Collapse'} ${cat.name}`);
         scheduleSave();
-        return;
-    }
-
-    const sw = event.target.closest('[data-action="toggle-disable"]');
-    if (sw) {
-        event.stopPropagation();
-        event.preventDefault();
-        const uid = sw.dataset.uid;
-        const entry = findEntry(state.data, uid);
-        if (!entry) return;
-
-        const data = state.data;
-        const world = state.worldName;
-        // Use the same tracked save pipeline as every other dashboard edit.
-        // The store helper rolls back this flag if persistence fails.
-        const disabled = !entry.disable;
-        const pending = setEntryDisabled(world, data, uid, disabled);
-        ++saveRevision;
-        ++pendingSaves;
-        state.dirty = true;
-        renderInfo();
-
-        // Patch just this card instead of re-rendering 300 of them: a full
-        // rebuild on every switch click is what makes rapid toggling feel slow
-        // and jump the scroll position.
-        const card = sw.closest('.st-codex-card');
-        card?.classList.toggle('st-codex-disabled', entry.disable);
-        sw.classList.toggle('is-on', !entry.disable);
-        sw.setAttribute('aria-pressed', entry.disable ? 'false' : 'true');
-        sw.title = entry.disable ? 'Enable this entry' : 'Disable this entry';
-        const chip = card?.querySelector('.st-codex-status');
-        if (chip) {
-            const status = statusOf(entry);
-            chip.className = `st-codex-status st-codex-status-${status.key}`;
-            chip.innerHTML = `<i></i>${status.label}`;
-        }
-        if (passesStatus(entry)) {
-            renderStats(sortedEntries(state.data));
-        } else {
-            // The card no longer belongs in the active status filter, so a
-            // partial patch would leave it visible and selectable.
-            renderBody();
-        }
-
-        pending.then(() => {
-            if (state.data === data) state.lastSaveAt = Date.now();
-        }).catch(error => {
-            console.error('[VisualLorebook] Could not toggle entry', error);
-            toast(error.message || 'Could not save that change.', true);
-        }).finally(() => {
-            --pendingSaves;
-            if (state.data === data) render();
-            resumeAutosave();
-        });
         return;
     }
 
     const card = event.target.closest('[data-action="open-entry"]');
     if (!card) return;
-    const uid = card.dataset.uid;
-    if (state.selectionMode) {
-        toggleSelected(uid);
-        return;
+    const entry = getEntryByKey(state.data, card.dataset.entryKey);
+    if (!entry) return;
+    if (state.selectionMode) toggleSelected(card, entry);
+    else openEntryEditor(app, entry);
+}
+
+async function toggleCardDisabled(sw) {
+    const card = sw.closest('.st-codex-card');
+    const key = card?.dataset.entryKey;
+    const data = state.data;
+    const entry = getEntryByKey(data, key);
+    if (!entry) return;
+
+    ++saveRevision;
+    ++pendingSaves;
+    state.dirty = true;
+    const pending = setEntryDisabled(state.worldName, data, entryUid(entry), !entry.disable, key);
+    if (passesStatus(entry)) {
+        card.classList.toggle('st-codex-disabled', Boolean(entry.disable));
+        sw.classList.toggle('is-on', !entry.disable);
+        sw.setAttribute('aria-pressed', String(!entry.disable));
+        sw.title = entry.disable ? 'Enable this entry' : 'Disable this entry';
+        renderStats(entriesOf(data));
+    } else {
+        renderBody();
     }
-    const entry = findEntry(state.data, uid);
-    if (entry) openEntryEditor(app, entry);
+
+    try {
+        await pending;
+        if (state.data === data) state.lastSaveAt = Date.now();
+    } catch (error) {
+        console.error('[VisualLorebook] Could not toggle entry', error);
+        toast(error.message || 'Could not save that change.', true);
+        if (state.data === data) {
+            if (isBookStale(data)) pendingReload = true;
+            renderBody();
+        }
+    } finally {
+        --pendingSaves;
+        if (state.data === data && !pendingSaves && !saveTimer) state.dirty = hasBookChanges(data);
+        resumeAutosave();
+        if (pendingReload && isOpen() && !app.busy && !state.dirty) void reloadCurrentBook();
+    }
 }
 
 /* -------------------------------------------------------------- persistence */
@@ -1388,7 +1421,6 @@ export function flushSave() {
     state.dirty = true;
     const revision = ++saveRevision;
     ++pendingSaves;
-    renderInfo();
     const operation = saveBook(world, data)
         .then(() => {
             if (state.worldName === world && state.data === data) {
@@ -1405,7 +1437,6 @@ export function flushSave() {
         }).finally(() => {
             --pendingSaves;
             resumeAutosave();
-            renderInfo();
             if (pendingReload) setTimeout(() => {
                 if (isOpen() && !pendingSaves && !state.dirty && !document.querySelector('.st-codex-modal-backdrop')) reloadCurrentBook();
             }, 0);

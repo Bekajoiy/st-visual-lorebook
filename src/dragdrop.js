@@ -6,12 +6,16 @@
  * Both persist through the app's save pipeline.
  */
 
-import { applyOrder, entryUid, findEntry, getEntryVisual, setCategories, setEntryVisual, sortedEntries } from './store.js';
+import { getEntryByKey, getEntryVisual, setCategories, setEntryVisual, sortedEntries } from './store.js';
 
 let drag = null;
 let lastIndicator = null;
 let lastCardTarget = null;
 let dropping = false;
+
+export function isDragDropActive() {
+    return drag !== null || dropping;
+}
 
 export function installDragDrop(app, root) {
     if (!root || root.dataset.dndBound === '1') return;
@@ -43,11 +47,11 @@ function onDragStart(app, event) {
 
     const card = event.target.closest('.st-codex-card');
     if (card) {
-        drag = { type: 'entry', uid: card.dataset.uid, catId: card.dataset.cat, el: card, data: app.data };
+        drag = { type: 'entry', key: card.dataset.entryKey, data: app.data };
         card.classList.add('st-codex-dragging');
         if (event.dataTransfer) {
             event.dataTransfer.effectAllowed = 'move';
-            event.dataTransfer.setData('text/plain', card.dataset.uid);
+            event.dataTransfer.setData('text/plain', card.dataset.entryKey);
         }
         return;
     }
@@ -76,7 +80,7 @@ function onDragOver(app, event) {
 
         const section = grid.closest('.st-codex-section');
         markSectionTarget(section);
-        markCardTarget(grid, event, drag.uid);
+        markCardTarget(grid, event, drag.key);
         return;
     }
 
@@ -99,7 +103,7 @@ function markSectionTarget(section) {
     lastIndicator = { el: section };
 }
 
-function markCardTarget(grid, event, draggedUid) {
+function markCardTarget(grid, event, draggedKey) {
     const card = event.target.closest('.st-codex-card');
     // Only touch the previously marked node instead of rewriting classes on
     // every card in the grid (O(N) DOM writes per dragover with 300 entries).
@@ -107,11 +111,12 @@ function markCardTarget(grid, event, draggedUid) {
         lastCardTarget.classList.remove('st-codex-drop-before', 'st-codex-drop-after');
         lastCardTarget = null;
     }
-    if (!card || card.dataset.uid === draggedUid) return;
+    if (!card || card.dataset.entryKey === draggedKey) return;
     const rect = card.getBoundingClientRect();
     const horizontal = event.clientX > rect.left + rect.width / 2;
     const vertical = event.clientY > rect.top + rect.height / 2;
-    const after = rect.width > 260 ? horizontal : vertical;
+    const columns = getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length;
+    const after = columns > 1 ? horizontal : vertical;
     card.classList.toggle('st-codex-drop-before', !after);
     card.classList.toggle('st-codex-drop-after', after);
     lastCardTarget = card;
@@ -142,13 +147,13 @@ async function onDrop(app, event) {
         event.preventDefault();
         const targetCat = grid.dataset.cat || 'uncategorized';
         const hovered = event.target.closest('.st-codex-card');
-        if (hovered && String(hovered.dataset.uid) === String(drag.uid)) {
+        if (hovered?.dataset.entryKey === drag.key) {
             cleanup();
             return;
         }
         const after = hovered?.classList.contains('st-codex-drop-after');
-        const uid = drag.uid;
-        await persistDrop(app, () => reorderEntry(app, uid, targetCat, hovered?.dataset.uid, Boolean(after)), true);
+        const key = drag.key;
+        await persistDrop(app, () => reorderEntry(app, key, targetCat, hovered?.dataset.entryKey, Boolean(after)), true);
         return;
     }
 
@@ -197,34 +202,34 @@ async function persistDrop(app, mutate, changesEntries = false) {
     }
 }
 
-function reorderEntry(app, uid, targetCat, targetUid, after) {
+function reorderEntry(app, key, targetCat, targetKey, after) {
     const data = app.data;
-    const entry = findEntry(data, uid);
+    const entry = getEntryByKey(data, key);
     if (!entry) return false;
 
-    const sourceCat = getEntryVisual(entry).categoryId;
+    const known = new Set(app.categories.map(category => category.id));
+    const categoryOf = item => {
+        const id = getEntryVisual(item).categoryId;
+        return known.has(id) ? id : 'uncategorized';
+    };
+    const sourceCat = categoryOf(entry);
+    const ordered = sortedEntries(data);
 
     // Current visual order of the destination category, minus the dragged card.
-    const order = sortedEntries(data)
-        .filter(({ entry: item }) => getEntryVisual(item).categoryId === targetCat && entryUid(item) && entryUid(item) !== uid)
-        .map(({ entry: item }) => entryUid(item));
+    const order = ordered.filter(item => item.key !== key && categoryOf(item.entry) === targetCat);
 
     let index = order.length;
-    if (targetUid && String(targetUid) !== String(uid)) {
-        const found = order.indexOf(String(targetUid));
+    if (targetKey !== undefined) {
+        const found = order.findIndex(item => item.key === targetKey);
         if (found !== -1) index = after ? found + 1 : found;
     }
-    order.splice(index, 0, String(uid));
-
-    setEntryVisual(entry, { categoryId: targetCat });
-    applyOrder(data, targetCat, order);
+    order.splice(index, 0, { key, entry });
+    order.forEach((item, sortOrder) => setEntryVisual(item.entry, item.key === key ? { categoryId: targetCat, sortOrder } : { sortOrder }));
 
     // Compact the source category so its sortOrder values stay contiguous.
     if (sourceCat !== targetCat) {
-        const sourceOrder = sortedEntries(data)
-            .filter(({ entry: item }) => getEntryVisual(item).categoryId === sourceCat && entryUid(item))
-            .map(({ entry: item }) => entryUid(item));
-        applyOrder(data, sourceCat, sourceOrder);
+        ordered.filter(item => item.key !== key && categoryOf(item.entry) === sourceCat)
+            .forEach((item, sortOrder) => setEntryVisual(item.entry, { sortOrder }));
     }
 }
 
